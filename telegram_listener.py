@@ -1,0 +1,3814 @@
+"""Visionarios-only Telegram signal copier for OroTelegramV2.
+
+Telegram credentials are entered at runtime. The authorized Telethon session is
+kept under the current user's AppData, never beside the project files.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import copy
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import shutil
+import sqlite3
+import threading
+import unicodedata
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+try:
+    from telethon import TelegramClient, events
+    from telethon.errors import SessionPasswordNeededError
+except ImportError:  # Provide a helpful screen when setup has not been run.
+    TelegramClient = events = None
+    SessionPasswordNeededError = Exception
+
+try:
+    from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageStat, ImageTk
+    import pytesseract
+except ImportError:
+    Image = ImageChops = ImageDraw = ImageEnhance = ImageFilter = ImageOps = ImageStat = ImageTk = pytesseract = None
+
+try:
+    import qrcode
+except ImportError:
+    qrcode = None
+
+try:
+    from telegram_trading import TelegramTradeExecutor
+except ImportError:
+    TelegramTradeExecutor = None
+
+try:
+    from local_secrets import (
+        delete_control_bot_config,
+        load_control_bot_config,
+        load_login_template,
+        save_control_bot_config,
+        save_login_template,
+    )
+except ImportError:
+    load_login_template = save_login_template = None
+    load_control_bot_config = save_control_bot_config = delete_control_bot_config = None
+
+from sticker_actions import find_sticker_action, save_sticker_action as persist_sticker_action
+from group_rules import (
+    create_rule,
+    empty_store,
+    load_group_rules,
+    resolve_rules,
+    rule_matches,
+    save_group_rules,
+)
+from telegram_control import TelegramControlBot
+from trade_history import TradeHistory, format_history_timestamp
+from visionarios import (
+    VisionariosTradeManager, parse_visionarios_signal,
+    parse_target_update, uses_visionarios_strategy,
+)
+
+
+APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2"
+SESSION_FILE = APP_DIR / "telegram_user"
+MEDIA_DIR = APP_DIR / "media"
+UI_PREFERENCES_FILE = APP_DIR / "ui_preferences.json"
+STICKER_TEMPLATE_DIR = Path(__file__).resolve().parent / "sticker_templates"
+STICKER_ACTIONS_FILE = APP_DIR / "sticker_actions.json"
+GROUP_RULES_FILE = APP_DIR / "group_rules.json"
+
+CONFIGURATION_STATUS = {
+    "unconfigured": ("○ SIN CONFIGURAR", "message"),
+    "one_off": ("✓ ASIGNADO A ESTE MENSAJE", "configured"),
+    "group_rule": ("↻ REGLA DEL GRUPO", "group_rule"),
+    "conflict": ("⚠ CONFLICTO", "error"),
+    "profile_disabled": ("⏸ PERFIL OFF · LECTOR ACTUAL", "disabled"),
+}
+
+RULE_ACTION_LABELS = {
+    "BUY_IMMEDIATE": "BUY inmediato",
+    "SELL_IMMEDIATE": "SELL inmediato",
+    "BUY_PROGRAMMED": "BUY programado",
+    "SELL_PROGRAMMED": "SELL programado",
+    "TP1": "TP1",
+    "TP2": "TP2",
+    "TP3": "TP3",
+}
+
+RULE_ACTIONS_BY_LABEL = {
+    label: action for action, label in RULE_ACTION_LABELS.items()
+}
+
+
+def _missing_programmed_fields(signal: dict | None) -> list[str]:
+    if not signal:
+        return ["SL", "TP1", "TP2", "TP3"]
+    missing = []
+    if signal.get("sl") is None:
+        missing.append("SL")
+    targets = signal.get("tp") or []
+    for level in range(1, 3):
+        if len(targets) < level or targets[level - 1] is None:
+            missing.append(f"TP{level}")
+    if (int(signal.get("order_count", 3)) != 2
+            and (len(targets) < 3 or targets[2] is None)
+            and not signal.get("tp3_open")):
+        missing.append("TP3")
+    return missing
+
+
+def _signal_values_from_fields(values: dict[str, str], direction: str) -> dict:
+    def numeric(field: str) -> float | None:
+        raw = values.get(field, "").strip()
+        if not raw:
+            return None
+        try:
+            value = float(raw.replace(",", "."))
+        except ValueError as exc:
+            raise ValueError(f"{field} debe ser un precio numérico.") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{field} debe ser un precio finito.")
+        return value
+
+    entry_low = numeric("entry_low")
+    entry_high = numeric("entry_high")
+    if entry_low is None and entry_high is not None:
+        entry_low = entry_high
+    if entry_high is None and entry_low is not None:
+        entry_high = entry_low
+    tp3_open = values.get("tp3", "").strip().upper() == "OPEN"
+    targets = [numeric("tp1"), numeric("tp2"), None if tp3_open else numeric("tp3")]
+    return {
+        "direction": direction,
+        "entry_low": entry_low,
+        "entry_high": entry_high,
+        "sl": numeric("sl"),
+        "tp": targets,
+        "tp3_open": tp3_open,
+    }
+
+
+def _derive_signal_capture_indices(
+    text: str, parsed_signal: dict | None, configured_signal: dict,
+) -> dict:
+    if (configured_signal.get("tp3_open")
+            and not (parsed_signal or {}).get("tp3_open")):
+        raise ValueError(
+            "TP3 solo puede ser Open en una regla reutilizable si el mensaje también dice Open."
+        )
+    normalized = _normalize_signal_text(text)
+    tokens = [
+        float(match.group(0))
+        for match in re.finditer(
+            r"(?<![A-Z0-9])\d{3,5}(?:[.,]\d+)?(?![A-Z0-9])",
+            normalized,
+        )
+    ]
+    parsed_targets = (parsed_signal or {}).get("tp") or []
+    configured_targets = configured_signal.get("tp") or []
+    field_values = {
+        "entry_low": (
+            (parsed_signal or {}).get("entry_low"),
+            configured_signal.get("entry_low"),
+        ),
+        "entry_high": (
+            (parsed_signal or {}).get("entry_high"),
+            configured_signal.get("entry_high"),
+        ),
+        "sl": (
+            (parsed_signal or {}).get("sl"),
+            configured_signal.get("sl"),
+        ),
+        "tp1": (
+            parsed_targets[0] if parsed_targets else None,
+            configured_targets[0] if configured_targets else None,
+        ),
+        "tp2": (
+            parsed_targets[1] if len(parsed_targets) > 1 else None,
+            configured_targets[1] if len(configured_targets) > 1 else None,
+        ),
+        "tp3": (
+            parsed_targets[2] if len(parsed_targets) > 2 else None,
+            configured_targets[2] if len(configured_targets) > 2 else None,
+        ),
+    }
+    indices = {}
+    used = set()
+    for field, (parsed_value, configured_value) in field_values.items():
+        candidate = parsed_value if parsed_value is not None else configured_value
+        if candidate is None:
+            continue
+        matching = [
+            index for index, token in enumerate(tokens)
+            if abs(token - float(candidate)) < 0.000001
+        ]
+        index = next((item for item in matching if item not in used), None)
+        if index is None and matching:
+            index = matching[0]
+        if index is None:
+            raise ValueError(
+                f"No pude asociar {field} con un precio variable del mensaje. "
+                "Usa una regla solo para este mensaje o conserva el valor detectado."
+            )
+        indices[field] = index
+        used.add(index)
+    return {
+        "indices": indices,
+        "tp3_open": bool(configured_signal.get("tp3_open")),
+    }
+
+
+def _apply_rule_signal(rule: dict, text: str, signal: dict | None) -> dict | None:
+    if rule.get("source") != "text":
+        return None
+    if rule.get("scope") == "message" and isinstance(rule.get("signal_override"), dict):
+        return dict(rule["signal_override"])
+    captures = rule.get("signal_field_captures")
+    if not isinstance(captures, dict):
+        return signal
+    tokens = [
+        float(match.group(0).replace(",", "."))
+        for match in re.finditer(
+            r"(?<![A-Z0-9])\d{3,5}(?:[.,]\d+)?(?![A-Z0-9])",
+            _normalize_signal_text(text),
+        )
+    ]
+    result = dict(signal or {
+        "direction": None,
+        "entry_low": None,
+        "entry_high": None,
+        "sl": None,
+        "tp": [None, None, None],
+    })
+    targets = list(result.get("tp") or [None, None, None])
+    targets.extend([None] * (3 - len(targets)))
+    field_targets = {
+        "entry_low": result,
+        "entry_high": result,
+        "sl": result,
+        "tp1": targets,
+        "tp2": targets,
+        "tp3": targets,
+    }
+    for field, index in captures.get("indices", {}).items():
+        if not isinstance(index, int) or index < 0 or index >= len(tokens):
+            continue
+        value = tokens[index]
+        if field in {"tp1", "tp2", "tp3"}:
+            field_targets[field][int(field[-1]) - 1] = value
+        else:
+            field_targets[field][field] = value
+    if captures.get("tp3_open"):
+        targets[2] = None
+        result["tp3_open"] = True
+    result["tp"] = targets[:3]
+    return result
+
+
+def _route_group_rule(
+    profile_active: bool,
+    rule_result: dict,
+    signal: dict | None,
+    text: str,
+    alert_direction: str | None,
+    tp_hit: int | None,
+    history_direction: str | None,
+    signal_conflict: bool,
+    sticker_error: str | None,
+) -> dict:
+    action = rule_result.get("action")
+    rule = rule_result.get("rule") or {}
+    conflict = profile_active and rule_result.get("status") == "conflict"
+    if not profile_active:
+        return {
+            "signal": signal,
+            "alert_direction": alert_direction,
+            "tp_hit": tp_hit,
+            "history_direction": history_direction,
+            "signal_conflict": signal_conflict,
+            "sticker_error": sticker_error,
+            "action": action,
+            "source": rule.get("source"),
+            "conflict": False,
+        }
+    if conflict or not action:
+        return {
+            "signal": None,
+            "alert_direction": None,
+            "tp_hit": None,
+            "history_direction": None,
+            "signal_conflict": False,
+            "sticker_error": sticker_error,
+            "action": action,
+            "source": rule.get("source"),
+            "conflict": conflict,
+        }
+    if action.endswith("_IMMEDIATE"):
+        return {
+            "signal": None,
+            "alert_direction": action.split("_", 1)[0],
+            "tp_hit": None,
+            "history_direction": action.split("_", 1)[0],
+            "signal_conflict": False,
+            "sticker_error": None,
+            "action": action,
+            "source": rule.get("source"),
+            "conflict": False,
+        }
+    if action.endswith("_PROGRAMMED"):
+        direction = action.split("_", 1)[0]
+        configured_signal = _apply_rule_signal(rule, text, signal)
+        if configured_signal is not None:
+            configured_signal["direction"] = direction
+        return {
+            "signal": configured_signal,
+            "alert_direction": None,
+            "tp_hit": None,
+            "history_direction": direction,
+            "signal_conflict": False,
+            "sticker_error": None,
+            "action": action,
+            "source": rule.get("source"),
+            "conflict": False,
+        }
+    return {
+        "signal": None,
+        "alert_direction": None,
+        "tp_hit": int(action[2:]),
+        "history_direction": None,
+        "signal_conflict": False,
+        "sticker_error": None,
+        "action": action,
+        "source": rule.get("source"),
+        "conflict": False,
+    }
+
+
+def _normalize_signal_text(text: str) -> str:
+    return unicodedata.normalize("NFKC", text or "").upper().replace(",", ".")
+
+
+def _provider_order_count(provider_name: str | None) -> int:
+    return 2 if "LOS VISIONARIOS CLUB" in _normalize_signal_text(provider_name or "") else 3
+
+
+def _signal_directions(
+    text: str, include_localized: bool = False, allow_market_bias: bool = False,
+) -> set[str]:
+    """Return recognized directions only when the message names GOLD or XAUUSD."""
+    normalized = _normalize_signal_text(text)
+    if not re.search(r"(?<![A-Z0-9])(?:GOLD|XAUUSD)(?![A-Z0-9])", normalized):
+        return set()
+
+    directions = set()
+    if re.search(r"(?<![A-Z0-9])BUY(?![A-Z0-9])", normalized):
+        directions.add("BUY")
+    if re.search(r"(?<![A-Z0-9])SELL(?![A-Z0-9])", normalized):
+        directions.add("SELL")
+    if allow_market_bias:
+        if re.search(r"(?<![A-Z0-9])BEARISH(?![A-Z0-9])", normalized):
+            directions.add("SELL")
+        if re.search(r"(?<![A-Z0-9])BULLISH(?![A-Z0-9])", normalized):
+            directions.add("BUY")
+    if include_localized:
+        if re.search(r"\bCOMPRA|\bCOMPRAR", normalized):
+            directions.add("BUY")
+        if re.search(r"\bVENTA|\bVENDER", normalized):
+            directions.add("SELL")
+    return directions
+
+
+def extract_signal(text: str, provider_name: str | None = None) -> dict | None:
+    """Parse the group's plain-text XAUUSD signal format without trading."""
+    normalized = _normalize_signal_text(text)
+    is_swiss = "SWISS CAPITAL TRADING" in _normalize_signal_text(provider_name or "")
+    provider_order_count = _provider_order_count(provider_name)
+    directions = _signal_directions(
+        normalized, include_localized=True, allow_market_bias=is_swiss,
+    )
+    if len(directions) != 1:
+        return None
+    direction = "BUY" if "BUY" in directions else "SELL"
+
+    def level(label_pattern: str) -> float | None:
+        match = re.search(rf"\b(?:{label_pattern})\b\s*[:=\-]?\s*(\d{{3,5}}(?:\.\d+)?)", normalized)
+        return float(match.group(1)) if match else None
+
+    stop = level(r"STOP\s*LOSS|SL")
+    targets = [
+        level(rf"(?:TP\s*{n}|{n}\s*(?:ST|ND|RD|TH)\s*TP)")
+        for n in range(1, 4)
+    ]
+    tp3_open = bool(re.search(
+        r"\b(?:TP\s*3|3\s*(?:ST|ND|RD|TH)?\s*TP)\b\s*[:=\-]?\s*OPEN\b",
+        normalized,
+    ))
+    if tp3_open:
+        targets[2] = None
+    order_count = (
+        2 if provider_order_count == 2 and targets[2] is None and not tp3_open
+        else 3
+    )
+    if order_count == 2:
+        targets = targets[:2]
+    entry_pattern = r"(?:ENTRY(?:\s*PRICE)?|ENTRADA)\s*[:=]?\s*(\d{3,5}(?:\.\d+)?)(?:\s*[-–]\s*(\d{3,5}(?:\.\d+)?))?"
+    if is_swiss:
+        entry_pattern = r"(?:(?:ENTRY(?:\s*PRICE)?|ENTRADA)|(?:BUY|SELL)\s+ZONE)\s*[:=]?\s*(\d{3,5}(?:\.\d+)?)(?:\s*[-–]\s*(\d{3,5}(?:\.\d+)?))?"
+    entry = re.search(entry_pattern, normalized)
+    signal = {
+        "direction": direction,
+        "entry_low": float(entry.group(1)) if entry else None,
+        "entry_high": float(entry.group(2) or entry.group(1)) if entry else None,
+        "sl": stop,
+        "tp": targets,
+    }
+    if order_count == 2:
+        signal["order_count"] = 2
+    if tp3_open:
+        signal["tp3_open"] = True
+    return signal
+
+
+def _format_signal_targets(signal: dict) -> str | None:
+    targets = signal.get("tp") or []
+    if (int(signal.get("order_count", 3)) == 2 and len(targets) == 2
+            and targets[0] is not None and targets[1] is not None):
+        return " / ".join(str(value) for value in targets)
+    if (len(targets) != 3 or targets[0] is None or targets[1] is None
+            or (targets[2] is None and not signal.get("tp3_open"))):
+        return None
+    return " / ".join(
+        "Open" if value is None else str(value) for value in targets
+    )
+
+
+def _is_sticker_media(document, downloaded_path: str) -> bool:
+    has_sticker_attribute = any(
+        attribute.__class__.__name__ == "DocumentAttributeSticker"
+        for attribute in getattr(document, "attributes", [])
+    ) if document else False
+    return has_sticker_attribute or Path(downloaded_path).suffix.lower() == ".webp"
+
+
+def _is_tgs_sticker(document) -> bool:
+    """Identify Telegram animated stickers before media is downloaded."""
+    if document is None:
+        return False
+    mime_type = str(getattr(document, "mime_type", "") or "").lower()
+    if mime_type in {"application/x-tgsticker", "application/x-tgs"}:
+        return True
+    for attribute in getattr(document, "attributes", []):
+        filename = str(getattr(attribute, "file_name", "") or "")
+        if filename.lower().endswith(".tgs"):
+            return True
+    return False
+
+
+def _should_show_in_activity(message: dict) -> bool:
+    return bool(
+        (message.get("text") or "").strip()
+        or message.get("is_sticker")
+        or message.get("tp_hit")
+    )
+
+
+def extract_alert_direction(text: str, provider_name: str | None = None) -> str | None:
+    """Recognize gold alerts naming the instrument or the explicit BUY/SELL NOW phrase."""
+    is_swiss = "SWISS CAPITAL TRADING" in _normalize_signal_text(provider_name or "")
+    # Swiss sends a structured setup after its confirmation sticker; its
+    # BEARISH/BULLISH text alone must not be treated as a standalone entry.
+    if is_swiss:
+        return None
+    directions = _signal_directions(text, allow_market_bias=is_swiss)
+    if len(directions) == 1:
+        return directions.pop()
+    if directions:
+        return None
+
+    normalized = _normalize_signal_text(text)
+    immediate = {
+        side for side in ("BUY", "SELL")
+        if re.search(rf"(?<![A-Z0-9]){side}\s+NOW(?![A-Z0-9])", normalized)
+    }
+    if _provider_order_count(provider_name) == 2:
+        if re.search(r"(?<![A-Z0-9])COMPRAR\s+AHORA(?![A-Z0-9])", normalized):
+            immediate.add("BUY")
+        if re.search(r"(?<![A-Z0-9])VENDER\s+AHORA(?![A-Z0-9])", normalized):
+            immediate.add("SELL")
+    return immediate.pop() if len(immediate) == 1 else None
+
+
+def extract_text_tp_hit(text: str) -> int | None:
+    """Recognize TP hit notices in message text or image captions."""
+    match = re.search(
+        r"(?<![A-Z0-9])TP\s*([1-3])\s*HIT(?![A-Z0-9])",
+        _normalize_signal_text(text),
+    )
+    return int(match.group(1)) if match else None
+
+
+def recognize_tp_sticker(path: str) -> int | None:
+    """Identify the known TP stickers by image, with OCR as a fallback."""
+    if not path or Image is None:
+        return None
+    try:
+        with Image.open(path) as source:
+            image = _normalized_sticker(source)
+
+        # Telegram stickers are fixed artwork with highly stylized lettering.
+        # Pixel comparison is more reliable than OCR for the known TP1/TP2/TP3.
+        if image is not None and ImageChops is not None and ImageStat is not None:
+            best_level = None
+            best_error = float("inf")
+            for level in (1, 2, 3):
+                template_path = STICKER_TEMPLATE_DIR / f"tp{level}.webp"
+                if not template_path.is_file():
+                    continue
+                with Image.open(template_path) as template_source:
+                    template = _normalized_sticker(template_source)
+                if template is None:
+                    continue
+                diff = ImageChops.difference(image, template)
+                error = sum(ImageStat.Stat(diff).mean) / (4 * 255)
+                if error < best_error:
+                    best_level, best_error = level, error
+            # Exact Telegram sticker files normally match nearly pixel-for-pixel.
+            if best_level is not None and best_error <= 0.018:
+                return best_level
+
+        if pytesseract is None or ImageEnhance is None or ImageFilter is None or ImageOps is None:
+            return None
+        with Image.open(path) as source:
+            rgba = source.convert("RGBA")
+            # Flatten transparency over white so OCR does not interpret transparent
+            # pixels as a gray background.
+            background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            background.alpha_composite(rgba)
+            image = ImageOps.grayscale(background.convert("RGB"))
+            image = ImageEnhance.Contrast(image).enhance(2.0)
+            image = image.resize((image.width * 3, image.height * 3))
+            image = image.filter(ImageFilter.SHARPEN)
+            tesseract_path = shutil.which("tesseract")
+            if not tesseract_path:
+                for candidate in (
+                    Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tesseract-OCR" / "tesseract.exe",
+                    Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Tesseract-OCR" / "tesseract.exe",
+                ):
+                    if candidate.is_file():
+                        tesseract_path = str(candidate)
+                        break
+            if not tesseract_path:
+                return None
+            pytesseract.pytesseract.tesseract_cmd = tesseract_path
+            for psm in (6, 11, 12):
+                text = pytesseract.image_to_string(image, config=f"--psm {psm}").upper()
+                text = text.replace("H1T", "HIT").replace("TPI", "TP1")
+                match = re.search(r"\bTP\s*([1-3])\s*HIT\b[!?.]*", text)
+                if match:
+                    return int(match.group(1))
+        return None
+    except Exception:
+        return None
+
+
+def recognize_sticker_action(path: str, document_id: int | str | None = None) -> str | None:
+    """Use a saved label first, then the built-in TP sticker recognition."""
+    action = find_sticker_action(path, document_id, STICKER_ACTIONS_FILE)
+    if action:
+        return action
+    tp_level = recognize_tp_sticker(path)
+    return f"TP{tp_level}" if tp_level else None
+
+
+def _normalized_sticker(source):
+    """Crop transparent padding and fit artwork into a stable comparison canvas."""
+    try:
+        rgba = source.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        bbox = alpha.point(lambda value: 255 if value > 20 else 0).getbbox()
+        if bbox:
+            rgba = rgba.crop(bbox)
+        rgba.thumbnail((128, 128), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGBA", (128, 128), (0, 0, 0, 0))
+        canvas.alpha_composite(rgba, ((128 - rgba.width) // 2, (128 - rgba.height) // 2))
+        return canvas
+    except Exception:
+        return None
+
+
+class TelegramMonitor:
+    def __init__(self) -> None:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        self.root = tk.Tk()
+        self.root.title("OroTelegramV2 · Visionarios · Lector de señales")
+        self.root.geometry("1200x710")
+        self.root.minsize(900, 600)
+        self.root.configure(bg="#10151b")
+        self.theme_mode = self._load_theme_mode()
+        self._theme_roles = {}
+        self._themed_windows = set()
+        self.events: queue.Queue = queue.Queue()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.client = None
+        self.dialogs: list = []
+        self.selected_dialogs: list = []
+        self.listener_active = False
+        self.pending_code = False
+        self.pending_password = False
+        self.message_handlers: dict[int, object] = {}
+        self.edited_handlers: dict[int, object] = {}
+        self.deletion_handler = None
+        self.telegram_update_lock = None
+        self.mt5_monitor_task = None
+        self.last_market_poll_message = None
+        self.trade_executor = TelegramTradeExecutor() if TelegramTradeExecutor else None
+        self.visionarios_manager = VisionariosTradeManager(
+            self.trade_executor,
+            notify=lambda event: self.events.put(("trade_notification", event)),
+        ) if self.trade_executor else None
+        self.trade_history = TradeHistory()
+        self.group_rules_error = None
+        try:
+            self.group_rules = load_group_rules(GROUP_RULES_FILE)
+        except (OSError, ValueError) as exc:
+            self.group_rules = empty_store()
+            self.group_rules_error = str(exc)
+        self.history_window = None
+        self.history_tree = None
+        self.history_page = 0
+        self.history_previous_button = None
+        self.history_next_button = None
+        if self.trade_executor:
+            self.trade_executor.notification_callback = lambda event: self.events.put(
+                ("trade_notification", event)
+            )
+            self.trade_executor.balance_callback = self.trade_history.initialize_balance
+        self.control_bot = None
+        self.control_task = None
+        self.control_config = None
+        self.copy_armed = False
+        self.copy_armed_at = None
+        self.trade_symbol_var = tk.StringVar(value="XAUUSD-VIP")
+        self.trade_volume_var = tk.StringVar(value="0.01")
+        self.active_trade_symbol = "XAUUSD-VIP"
+        self.active_trade_volume = 0.01
+        self._build_ui()
+        self._apply_theme_to(self.root, register=True)
+        self.root.bind_all("<Map>", self._theme_mapped_window, add="+")
+        if self.group_rules_error:
+            self.root.after(
+                100,
+                lambda: messagebox.showerror(
+                    "No se pudieron cargar las reglas por grupo",
+                    f"El modo personalizado está desactivado hasta corregir el archivo:\n{self.group_rules_error}",
+                    parent=self.root,
+                ),
+            )
+        self._restore_login_template()
+        self._restore_control_bot_config()
+        self.root.after(150, self._drain_events)
+        self.root.after(700, self._start_saved_control_bot)
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        threading.Thread(target=self._run_loop, daemon=True).start()
+
+    def _build_ui(self) -> None:
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TCombobox", fieldbackground="#202a34", background="#202a34", foreground="#e8edf2")
+        style.configure(
+            "Treeview",
+            background="#18212a",
+            fieldbackground="#18212a",
+            foreground="#e8edf2",
+            rowheight=26,
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#202a34",
+            foreground="#d1dbe5",
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Treeview",
+            background=[("selected", "#197a55")],
+            foreground=[("selected", "white")],
+        )
+
+        header = tk.Frame(self.root, bg="#10151b")
+        header.pack(fill="x", padx=18, pady=(10, 5))
+        tk.Label(
+            header, text="O", bg="#197a55", fg="white",
+            font=("Segoe UI", 13, "bold"), width=2, pady=2,
+        ).pack(side="left", padx=(0, 10))
+        brand = tk.Frame(header, bg="#10151b")
+        brand.pack(side="left")
+        tk.Label(
+            brand, text="OroTelegram", bg="#10151b", fg="#e8edf2",
+            font=("Segoe UI", 15, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            brand, text="LECTOR DE SEÑALES · CONTROL DE OPERACIONES",
+            bg="#10151b", fg="#9aa6b2", font=("Segoe UI", 7, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            header, text="SOLO MT5 DEMO", bg="#19382f", fg="#57d99a",
+            font=("Segoe UI", 8, "bold"), padx=9, pady=5,
+        ).pack(side="right")
+        self.theme_button = tk.Button(
+            header, command=self._toggle_theme,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=9, pady=5,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        )
+        self.theme_button.pack(side="right", padx=(0, 8))
+        warning = tk.Frame(
+            self.root, bg="#2c2518", highlightthickness=1,
+            highlightbackground="#514126",
+        )
+        warning.pack(fill="x", padx=18, pady=(0, 6))
+        tk.Label(
+            warning,
+            text="Las señales se ejecutan sin comparar el precio actual con sus niveles. MT5 aún puede rechazar SL/TP inválidos.",
+            bg="#2c2518", fg="#e0a34a", font=("Segoe UI", 8),
+            anchor="w", padx=9, pady=4, wraplength=1000, justify="left",
+        ).pack(fill="x")
+
+        auth = tk.Frame(
+            self.root, bg="#18212a", padx=12, pady=10,
+            highlightthickness=1, highlightbackground="#303943",
+        )
+        auth.pack(fill="x", padx=18, pady=(0, 7))
+        self.api_id = self._field(auth, "API ID", 0, width=15)
+        self.api_hash = self._field(auth, "API HASH", 1, width=38, show="•")
+        self.phone = self._field(auth, "Teléfono con prefijo (p. ej. +57...)", 2, width=22)
+        auth.grid_columnconfigure(0, weight=1)
+        auth.grid_columnconfigure(1, weight=2)
+        auth.grid_columnconfigure(2, weight=2)
+        self.auth_button = tk.Button(
+            auth, text="CONECTAR TELEGRAM", command=self.connect,
+            bg="#197a55", activebackground="#238f65", fg="white",
+            activeforeground="white", relief="flat", padx=9, pady=5,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        )
+        self.auth_button.grid(row=0, column=6, rowspan=2, padx=(8, 0), sticky="nsew")
+        self.status = tk.Label(
+            auth, text="Desconectado", bg="#18212a", fg="#e0a34a",
+            anchor="w", font=("Segoe UI", 8),
+        )
+        self.status.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(4, 0))
+        self.prompt = tk.Entry(
+            auth, bg="#111820", fg="#e8edf2", insertbackground="white",
+            relief="flat", font=("Segoe UI", 9),
+        )
+        self.prompt.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0), ipady=3)
+        self.prompt_button = tk.Button(
+            auth, text="ENVIAR CÓDIGO / CONTRASEÑA", command=self.submit_prompt,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        )
+        self.prompt_button.grid(row=3, column=4, columnspan=3, padx=(6, 0), sticky="ew", pady=(4, 0))
+        self.resend_button = tk.Button(
+            auth, text="SOLICITAR CÓDIGO NUEVO", command=self.resend_code,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        )
+        self.resend_button.grid(row=4, column=4, columnspan=2, sticky="ew", pady=(4, 0))
+        self.qr_button = tk.Button(
+            auth, text="INICIAR CON QR", command=self.start_qr_login,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        )
+        self.qr_button.grid(row=4, column=3, sticky="ew", padx=(5, 0), pady=(4, 0))
+        self.save_template_button = tk.Button(
+            auth, text="GUARDAR PLANTILLA", command=self.save_login_template,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8, pady=4,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        )
+        self.save_template_button.grid(row=4, column=0, columnspan=3, sticky="ew", padx=(0, 5), pady=(4, 0))
+        self.prompt.grid_remove()
+        self.prompt_button.grid_remove()
+        self.resend_button.grid_remove()
+
+        self.qr_view = tk.Label(self.root, bg="#10151b")
+        self.qr_image_ref = None
+        self.qr_view.pack_forget()
+
+        workspace = tk.Frame(self.root, bg="#10151b")
+        self.workspace = workspace
+        workspace.pack(fill="both", expand=True, padx=18, pady=(0, 8))
+        workspace.grid_columnconfigure(0, weight=3, uniform="workspace")
+        workspace.grid_columnconfigure(1, weight=2, uniform="workspace")
+        workspace.grid_rowconfigure(0, weight=0)
+        workspace.grid_rowconfigure(1, weight=1)
+
+        group = tk.Frame(
+            workspace, bg="#18212a", padx=10, pady=8,
+            highlightthickness=1, highlightbackground="#303943",
+        )
+        group.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 6))
+        tk.Label(
+            group, text="GRUPOS Y LECTURA",
+            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 9, "bold"),
+        ).grid(row=0, column=0, columnspan=3, sticky="w")
+        tk.Label(
+            group, text="Ctrl / Shift para seleccionar varios",
+            bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7),
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(1, 4))
+        self.group_listbox = tk.Listbox(
+            group, selectmode=tk.EXTENDED, height=4, exportselection=False,
+            bg="#111820", fg="#e8edf2", selectbackground="#197a55",
+            relief="flat", activestyle="none", font=("Segoe UI", 8),
+            highlightthickness=1, highlightbackground="#303943",
+        )
+        self.group_listbox.grid(row=2, column=0, sticky="nsew")
+        group_scrollbar = ttk.Scrollbar(
+            group, orient="vertical", command=self.group_listbox.yview,
+        )
+        group_scrollbar.grid(row=2, column=1, sticky="ns")
+        self.group_listbox.configure(yscrollcommand=group_scrollbar.set, state="disabled")
+        self.listen_button = tk.Button(
+            group, text="INICIAR LECTURA", command=self.toggle_listener,
+            state="disabled", bg="#197a55", activebackground="#238f65",
+            fg="white", activeforeground="white", relief="flat",
+            padx=9, pady=5, font=("Segoe UI", 8, "bold"), cursor="hand2",
+        )
+        self.listen_button.grid(row=2, column=2, padx=(8, 0), sticky="ns")
+        self.group_modes_button = tk.Button(
+            group, text="CONFIGURAR GRUPOS: OPERABLE / SOLO LECTURA",
+            command=self.configure_group_modes, state="disabled",
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=9, pady=4,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        )
+        self.group_modes_button.grid(
+            row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0),
+        )
+        group.grid_columnconfigure(0, weight=1)
+
+        controls_card = tk.Frame(
+            workspace, bg="#18212a", padx=10, pady=8,
+            highlightthickness=1, highlightbackground="#303943",
+        )
+        controls_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 6))
+        tk.Label(
+            controls_card, text="OPERACIÓN Y CONTROL REMOTO",
+            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 5))
+        controls = tk.Frame(controls_card, bg="#18212a")
+        controls.pack(fill="x")
+        tk.Label(
+            controls, text="DEMO", bg="#19382f", fg="#57d99a",
+            font=("Segoe UI", 7, "bold"), padx=6, pady=3,
+        ).pack(side="left", padx=(0, 7))
+        tk.Label(controls, text="PAR", bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7, "bold")).pack(side="left", padx=(0, 3))
+        self.trade_symbol_entry = tk.Entry(
+            controls, textvariable=self.trade_symbol_var, width=12,
+            bg="#111820", fg="#e8edf2", insertbackground="white",
+            relief="flat", justify="center", font=("Segoe UI", 8),
+        )
+        self.trade_symbol_entry.pack(side="left", ipady=3)
+        tk.Label(controls, text="LOTE", bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7, "bold")).pack(side="left", padx=(7, 3))
+        self.trade_volume_entry = tk.Entry(
+            controls, textvariable=self.trade_volume_var, width=5,
+            bg="#111820", fg="#e8edf2", insertbackground="white",
+            relief="flat", justify="center", font=("Segoe UI", 8),
+        )
+        self.trade_volume_entry.pack(side="left", ipady=3)
+        self.trade_button = tk.Button(
+            controls, text="ARMAR COPIA", command=self.toggle_copy,
+            bg="#197a55", activebackground="#238f65", fg="white",
+            activeforeground="white", relief="flat", padx=7, pady=4,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        )
+        self.trade_button.pack(side="left", padx=(7, 0))
+        self.trade_status = tk.Label(
+            controls_card,
+            text=self.trade_executor.active_summary() if self.trade_executor else "MT5 no disponible",
+            bg="#18212a", fg="#e0a34a", anchor="w",
+            font=("Segoe UI", 8), wraplength=430, justify="left",
+        )
+        self.trade_status.pack(fill="x", pady=(4, 5))
+        mode_controls = tk.Frame(controls_card, bg="#18212a")
+        mode_controls.pack(fill="x", pady=(0, 5))
+        self.scheduled_signals_button = tk.Button(
+            mode_controls, text="ENTRADAS PENDIENTES MT5",
+            command=self.show_scheduled_signals,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8, pady=4,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+            state="normal" if self.trade_executor else "disabled",
+        )
+        self.scheduled_signals_button.pack(side="left", padx=(8, 0))
+        tk.Frame(controls_card, bg="#303943", height=1).pack(fill="x", pady=(0, 5))
+        remote_controls = tk.Frame(controls_card, bg="#18212a")
+        remote_controls.pack(fill="x")
+        self.control_token_entry = tk.Entry(
+            remote_controls, width=19, show="•", bg="#111820", fg="#e8edf2",
+            insertbackground="white", relief="flat", font=("Segoe UI", 8),
+        )
+        self.control_token_entry.pack(side="left", padx=(0, 5), ipady=3)
+        self.control_bot_button = tk.Button(
+            remote_controls, text="VINCULAR BOT", command=self.toggle_control_bot,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=7, pady=4,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        )
+        self.control_bot_button.pack(side="left")
+        self.control_status = tk.Label(
+            controls_card, text="Control remoto desconectado.",
+            bg="#18212a", fg="#9aa6b2", anchor="w",
+            font=("Segoe UI", 7), wraplength=430, justify="left",
+        )
+        self.control_status.pack(fill="x", pady=(4, 0))
+
+        activity = tk.Frame(
+            workspace, bg="#18212a", padx=10, pady=8,
+            highlightthickness=1, highlightbackground="#303943",
+        )
+        self.activity = activity
+        activity.grid(row=1, column=0, sticky="nsew", padx=(0, 6), pady=(2, 0))
+        activity_header = tk.Frame(activity, bg="#18212a")
+        activity_header.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            activity_header, text="ACTIVIDAD RECIENTE",
+            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        self.activity_filter_var = tk.StringVar(value="Todos")
+        self.activity_filter = tk.Button(
+            activity_header, text="Todos  ▾", command=self._show_activity_filter_menu,
+            bg="#111820", activebackground="#202a34", fg="#d1dbe5",
+            activeforeground="#ffffff", relief="flat", padx=10, pady=5,
+            font=("Segoe UI", 8), cursor="hand2",
+        )
+        self._theme_roles[self.activity_filter] = "button"
+        self.activity_filter.pack(side="right")
+        self.activity_filter_menu = tk.Menu(
+            self.root, tearoff=0, bg="#18212a", fg="#e8edf2",
+            activebackground="#344454", activeforeground="#ffffff",
+            relief="flat", borderwidth=1,
+        )
+        self.activity_filter_options = (
+            "Todos", "Sin configurar", "Asignado a este mensaje",
+            "Regla del grupo", "Conflicto", "Perfil desactivado",
+        )
+        for option in self.activity_filter_options:
+            self.activity_filter_menu.add_command(
+                label=option,
+                command=lambda value=option: self._set_activity_filter(value),
+            )
+        tk.Label(
+            activity, text="Filtra por configuración · el punto indica el estado",
+            bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7),
+        ).pack(anchor="w", pady=(0, 5))
+        activity_log = tk.Frame(activity, bg="#111820")
+        activity_log.pack(fill="both", expand=True, pady=(0, 6))
+        activity_style = ttk.Style()
+        activity_style.configure(
+            "Activity.Treeview",
+            background="#111820", fieldbackground="#111820",
+            foreground="#e8edf2", rowheight=28, font=("Segoe UI", 9),
+        )
+        activity_style.map(
+            "Activity.Treeview",
+            background=[("selected", "#344454")],
+            foreground=[("selected", "#ffffff")],
+        )
+        self.log = ttk.Treeview(
+            activity_log, style="Activity.Treeview", show="tree",
+            height=6, selectmode="browse",
+        )
+        self.log.column("#0", width=570, stretch=True)
+        self.log.tag_configure("error", foreground="#e8edf2")
+        self.log.tag_configure("signal", foreground="#e8edf2")
+        self.log.tag_configure("message", foreground="#e8edf2")
+        self.log.tag_configure("configured", foreground="#e8edf2")
+        self.log.tag_configure("group_rule", foreground="#e8edf2")
+        self.log.tag_configure("disabled", foreground="#e8edf2")
+        activity_scroll = ttk.Scrollbar(
+            activity_log, orient="vertical", command=self.log.yview,
+        )
+        self.log.configure(yscrollcommand=activity_scroll.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        activity_scroll.pack(side="right", fill="y")
+        self._activity_messages = {}
+        self._activity_images = {}
+        self._activity_filtered_out = set()
+        sticker_tools = tk.Frame(activity, bg="#18212a")
+        sticker_tools.pack(fill="x", pady=(0, 5))
+        self.classify_selected_sticker_button = tk.Button(
+            sticker_tools, text="CLASIFICAR STICKER",
+            command=self.classify_selected_sticker, state="disabled",
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8, pady=4,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        )
+        self.classify_selected_sticker_button.pack(side="left")
+        self.configure_message_button = tk.Button(
+            sticker_tools, text="CONFIGURAR MENSAJE",
+            command=self.configure_selected_message, state="disabled",
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8, pady=4,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        )
+        self.configure_message_button.pack(side="left", padx=(8, 0))
+        self.group_rules_button = tk.Button(
+            sticker_tools, text="REGLAS DEL GRUPO",
+            command=self.manage_selected_group_rules, state="disabled",
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8, pady=4,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        )
+        self.group_rules_button.pack(side="left", padx=(8, 0))
+        self.classify_saved_sticker_button = tk.Button(
+            sticker_tools, text="ABRIR STICKER…",
+            command=self.choose_saved_sticker, bg="#344454",
+            activebackground="#405363", fg="white", activeforeground="white",
+            relief="flat", padx=8, pady=4, font=("Segoe UI", 7, "bold"),
+            cursor="hand2",
+        )
+        self.classify_saved_sticker_button.pack(side="left", padx=(8, 0))
+        self.history_button = tk.Button(
+            sticker_tools, text="HISTORIAL COMPLETO", command=self.show_history,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8, pady=4,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        )
+        self.history_button.pack(side="right")
+
+        detail_panel = tk.Frame(
+            workspace, bg="#18212a", padx=10, pady=8,
+            highlightthickness=1, highlightbackground="#303943",
+        )
+        detail_panel.grid(row=1, column=1, sticky="nsew", padx=(6, 0), pady=(2, 0))
+        tk.Label(
+            detail_panel, text="REGISTRO DEL MENSAJE",
+            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 5))
+        self.detail = tk.Text(
+            detail_panel, height=12, bg="#111820", fg="#d1dbe5",
+            font=("Segoe UI", 9), relief="flat", wrap="word",
+            borderwidth=0, padx=12, pady=10, spacing1=2,
+            highlightthickness=1, highlightbackground="#303943",
+        )
+        self.detail.pack(fill="both", expand=True)
+        self._set_detail(
+            "Selecciona un mensaje de Actividad reciente para ver aquí su grupo, contenido, datos reconocidos y resultado.\n\n"
+            "Los mensajes de texto y stickers aparecen en la actividad; las imágenes comunes se omiten."
+        )
+        self.log.bind("<<TreeviewSelect>>", self.show_selected)
+        self.log.bind("<Double-1>", self.configure_selected_message)
+        self.log.bind("<Button-3>", self._show_activity_context_menu)
+
+    def _activity_status_color(self, status: str) -> tuple[str, str]:
+        colors = self._theme_colors()
+        if status == "one_off":
+            return "#173F8A", "#173F8A"
+        if status == "group_rule":
+            return colors["green_text"], colors["green_text"]
+        if status == "conflict":
+            return colors["red_text"], colors["red_text"]
+        if status == "profile_disabled":
+            return "", colors["amber_text"]
+        return colors["muted"], colors["muted"]
+
+    def _make_activity_image(self, msg: dict):
+        """Create a status dot, optionally paired with the sticker thumbnail."""
+        if Image is None or ImageDraw is None or ImageTk is None:
+            return None
+        status = msg.get("configuration_status", "unconfigured")
+        fill, outline = self._activity_status_color(status)
+        try:
+            dot = Image.new("RGBA", (12, 12), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(dot)
+            outline_rgb = tuple(int(outline[i:i + 2], 16) for i in (1, 3, 5))
+            draw.ellipse((2, 2, 9, 9), outline=outline_rgb, width=2)
+            if fill:
+                fill_rgb = tuple(int(fill[i:i + 2], 16) for i in (1, 3, 5))
+                draw.ellipse((4, 4, 7, 7), fill=fill_rgb)
+            media_path = msg.get("path")
+            if msg.get("is_sticker") and media_path and Path(media_path).is_file():
+                with Image.open(media_path) as source:
+                    preview = source.convert("RGBA")
+                preview.thumbnail((22, 22))
+                image = Image.new("RGBA", (38, 24), (0, 0, 0, 0))
+                image.alpha_composite(dot, (0, 6))
+                image.alpha_composite(preview, (15, (24 - preview.height) // 2))
+            else:
+                image = Image.new("RGBA", (14, 24), (0, 0, 0, 0))
+                image.alpha_composite(dot, (1, 6))
+            return ImageTk.PhotoImage(image)
+        except (OSError, ValueError):
+            return None
+
+    def _show_activity_filter_menu(self) -> None:
+        try:
+            self.activity_filter_menu.tk_popup(
+                self.activity_filter.winfo_rootx(),
+                self.activity_filter.winfo_rooty() + self.activity_filter.winfo_height(),
+            )
+        finally:
+            self.activity_filter_menu.grab_release()
+
+    def _set_activity_filter(self, selected: str) -> None:
+        self.activity_filter_var.set(selected)
+        label = "Todos" if selected == "Todos" else selected
+        if len(label) > 23:
+            label = label[:20] + "…"
+        self.activity_filter.configure(text=f"{label}  ▾")
+        self._refresh_activity_filter()
+
+    def _refresh_activity_filter(self, _event=None) -> None:
+        selected = self.activity_filter_var.get()
+        status_by_filter = {
+            "Sin configurar": "unconfigured",
+            "Asignado a este mensaje": "one_off",
+            "Regla del grupo": "group_rule",
+            "Conflicto": "conflict",
+            "Perfil desactivado": "profile_disabled",
+        }
+        wanted = status_by_filter.get(selected)
+        for item_id, msg in self._activity_messages.items():
+            if not self.log.exists(item_id):
+                continue
+            matches = wanted is None or msg.get("configuration_status") == wanted
+            if matches:
+                self.log.move(item_id, "", "end")
+                self._activity_filtered_out.discard(item_id)
+            else:
+                self.log.detach(item_id)
+                self._activity_filtered_out.add(item_id)
+
+    @staticmethod
+    def _load_theme_mode() -> str:
+        try:
+            saved = json.loads(UI_PREFERENCES_FILE.read_text(encoding="utf-8"))
+            return "light" if saved.get("theme") == "light" else "dark"
+        except (OSError, ValueError, TypeError, AttributeError):
+            return "dark"
+
+    def _theme_colors(self) -> dict[str, str]:
+        if self.theme_mode == "light":
+            return {
+                "window": "#F3F5F7", "panel": "#FFFFFF", "field": "#FFFFFF",
+                "control": "#E9EEF2", "border": "#D0D7DE", "text": "#17212B",
+                "muted": "#667085", "selected": "#DCE6EF", "green": "#137A4A",
+                "green_text": "#137A4A", "red": "#A6333E", "red_text": "#A6333E",
+                "amber": "#FFF4D6", "amber_text": "#8A5A00", "blue_text": "#246B9A",
+                "input_text": "#17212B", "selection_text": "#123B2B",
+                "tree_heading": "#E9EEF2",
+            }
+        return {
+            "window": "#000000", "panel": "#000000", "field": "#080808",
+            "control": "#111111", "border": "#292929", "text": "#F4F4F5",
+            "muted": "#B3B3B3", "selected": "#203247", "green": "#197A55",
+            "green_text": "#57D99A", "red": "#8D3540", "red_text": "#FF7777",
+            "amber": "#241D0E", "amber_text": "#F0B64C", "blue_text": "#67B8FF",
+            "input_text": "#F4F4F5", "selection_text": "#FFFFFF",
+            "tree_heading": "#181818",
+        }
+
+    def _infer_theme_role(self, widget) -> str:
+        widget_class = widget.winfo_class()
+        if widget is self.root or widget_class == "Toplevel":
+            return "window"
+        try:
+            background = str(widget.cget("bg")).lower()
+        except tk.TclError:
+            background = ""
+        background_roles = {
+            "#10151b": "window", "#18212a": "panel", "#111820": "field",
+            "#202a34": "field", "#303943": "border",
+            "#514126": "border", "#2c2518": "warning", "#19382f": "green",
+            "#197a55": "green", "#238f65": "green", "#8d3540": "red",
+            "#344454": "button", "#405363": "button",
+        }
+        if widget_class in {"Entry", "Text", "Listbox"}:
+            return "field"
+        if widget_class == "Treeview":
+            return "tree"
+        if widget_class == "Button":
+            return background_roles.get(background, "button")
+        if widget_class in {"Frame", "Labelframe", "TFrame", "Toplevel"}:
+            return background_roles.get(background, "panel")
+        if widget_class == "Label":
+            return background_roles.get(background, "panel")
+        return background_roles.get(background, "panel")
+
+    def _register_theme_tree(self, widget) -> None:
+        try:
+            self._theme_roles.setdefault(widget, self._infer_theme_role(widget))
+            children = widget.winfo_children()
+        except tk.TclError:
+            return
+        for child in children:
+            self._register_theme_tree(child)
+
+    @staticmethod
+    def _safe_widget_configure(widget, **options) -> None:
+        for option, value in options.items():
+            try:
+                widget.configure(**{option: value})
+            except tk.TclError:
+                continue
+
+    def _apply_theme_to(self, widget, register: bool = False) -> None:
+        colors = self._theme_colors()
+        if register:
+            self._register_theme_tree(widget)
+        try:
+            descendants = widget.winfo_children()
+            widget_class = widget.winfo_class()
+        except tk.TclError:
+            return
+
+        role = self._theme_roles.get(widget, self._infer_theme_role(widget))
+        self._theme_roles[widget] = role
+        background_key = {
+            "window": "window", "panel": "panel", "field": "field",
+            "button": "control", "green": "green", "red": "red",
+            "warning": "amber", "border": "border", "tree": "panel",
+        }.get(role, "panel")
+        options = {"bg": colors[background_key], "highlightbackground": colors["border"]}
+        if widget_class in {"Entry", "Text", "Listbox", "Label", "Button", "Treeview", "Toplevel", "Tk"}:
+            options["fg"] = colors["text"]
+        if role == "green" or role == "red":
+            options["fg"] = "#FFFFFF"
+        if role == "warning":
+            options["fg"] = colors["amber_text"]
+        if widget_class == "Label":
+            try:
+                old_fg = str(widget.cget("fg")).lower()
+            except tk.TclError:
+                old_fg = ""
+            semantic = {
+                "#57d99a": colors["green_text"], "#ff7777": colors["red_text"],
+                "#e0a34a": colors["amber_text"], "#67b8ff": colors["blue_text"],
+                "#137a4a": colors["green_text"], "#a6333e": colors["red_text"],
+                "#8a5a00": colors["amber_text"], "#246b9a": colors["blue_text"],
+            }
+            if old_fg in semantic:
+                options["fg"] = semantic[old_fg]
+        self._safe_widget_configure(widget, **options)
+
+        if widget_class in {"Entry", "Text"}:
+            self._safe_widget_configure(widget, insertbackground=colors["text"])
+        if widget_class == "Listbox":
+            self._safe_widget_configure(
+                widget, selectbackground=colors["selected"],
+                selectforeground=colors["selection_text"],
+            )
+        if widget_class == "Button":
+            self._safe_widget_configure(
+                widget, activebackground=colors[background_key],
+                activeforeground=options.get("fg", colors["text"]),
+            )
+
+        for child in descendants:
+            self._apply_theme_to(child, register=register)
+
+        if widget is self.root:
+            style = ttk.Style()
+            style.configure(
+                "TCombobox", fieldbackground=colors["field"],
+                background=colors["control"], foreground=colors["text"],
+                arrowcolor=colors["text"],
+            )
+            for tree_style in ("Treeview", "Activity.Treeview"):
+                style.configure(
+                    tree_style, background=colors["panel"],
+                    fieldbackground=colors["panel"], foreground=colors["text"],
+                    rowheight=28 if tree_style == "Activity.Treeview" else 26,
+                )
+                style.map(
+                    tree_style,
+                    background=[("selected", colors["selected"])],
+                    foreground=[("selected", colors["text"])],
+                )
+            style.configure(
+                "Treeview.Heading", background=colors["tree_heading"],
+                foreground=colors["text"], font=("Segoe UI", 9, "bold"),
+            )
+            style.configure(
+                "Vertical.TScrollbar", background=colors["control"],
+                troughcolor=colors["panel"], arrowcolor=colors["muted"],
+            )
+            if hasattr(self, "activity_filter_menu"):
+                self.activity_filter_menu.configure(
+                    bg=colors["panel"], fg=colors["text"],
+                    activebackground=colors["selected"],
+                    activeforeground=colors["text"],
+                )
+            if hasattr(self, "detail"):
+                self.detail.tag_configure(
+                    "meta", foreground=colors["muted"], font=("Segoe UI", 8),
+                )
+                self.detail.tag_configure(
+                    "section", foreground=colors["green_text"],
+                    font=("Segoe UI", 9, "bold"), spacing1=7, spacing3=2,
+                )
+                self.detail.tag_configure(
+                    "accent", foreground=colors["blue_text"],
+                    font=("Segoe UI", 9, "bold"),
+                )
+            if hasattr(self, "log"):
+                for tag in ("error", "signal", "message", "configured", "group_rule", "disabled"):
+                    self.log.tag_configure(tag, foreground=colors["text"])
+            if self.history_tree and self.history_tree.winfo_exists():
+                self.history_tree.tag_configure("ignored", foreground=colors["red_text"])
+                self.history_tree.tag_configure("executed", foreground=colors["green_text"])
+            if hasattr(self, "theme_button"):
+                self.theme_button.configure(
+                    text="☀ MODO CLARO" if self.theme_mode == "dark" else "☾ MODO OSCURO",
+                )
+
+    def _toggle_theme(self) -> None:
+        self.theme_mode = "light" if self.theme_mode == "dark" else "dark"
+        self._apply_theme_to(self.root, register=True)
+        for item_id, msg in self._activity_messages.items():
+            icon = self._make_activity_image(msg)
+            self.log.item(item_id, image=icon)
+            if icon is not None:
+                self._activity_images[item_id] = icon
+        try:
+            APP_DIR.mkdir(parents=True, exist_ok=True)
+            UI_PREFERENCES_FILE.write_text(
+                json.dumps({"theme": self.theme_mode}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    def _theme_mapped_window(self, event) -> None:
+        try:
+            window = event.widget.winfo_toplevel()
+            key = str(window)
+            if window is self.root or key in self._themed_windows:
+                return
+            self._themed_windows.add(key)
+            window.after_idle(
+                lambda current=window: self._apply_theme_to(current, register=True)
+                if current.winfo_exists() else None
+            )
+        except tk.TclError:
+            return
+
+    @staticmethod
+    def _field(parent, label, col, width=20, show=None):
+        cell = tk.Frame(parent, bg="#18212a")
+        cell.grid(row=0, column=col, rowspan=2, padx=(0, 8), sticky="nsew")
+        tk.Label(
+            cell, text=label, bg="#18212a", fg="#9aa6b2",
+            anchor="w", font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w")
+        field = tk.Entry(
+            cell, width=width, show=show, bg="#111820", fg="#e8edf2",
+            insertbackground="white", relief="flat", font=("Segoe UI", 9),
+        )
+        field.pack(fill="x", pady=(5, 0), ipady=6)
+        return field
+
+    def _restore_login_template(self) -> None:
+        if load_login_template is None:
+            return
+        try:
+            saved = load_login_template()
+            if not saved:
+                return
+            self.api_id.insert(0, saved["api_id"])
+            self.api_hash.insert(0, saved["api_hash"])
+            self.phone.insert(0, saved["phone"])
+            self.status.configure(text="Plantilla local descifrada para este usuario de Windows", fg="#57d99a")
+        except Exception as exc:
+            self.status.configure(text=f"No pude abrir la plantilla local: {exc}", fg="#ff7777")
+
+    def save_login_template(self) -> None:
+        if save_login_template is None:
+            self.status.configure(text="No está disponible el cifrado local de Windows.", fg="#ff7777")
+            return
+        api_id = self.api_id.get().strip()
+        api_hash = self.api_hash.get().strip()
+        phone = self.phone.get().strip()
+        try:
+            int(api_id)
+            if not api_hash or not phone:
+                raise ValueError
+            save_login_template(api_id, api_hash, phone)
+            self.status.configure(text="Plantilla guardada cifrada en este usuario de Windows.", fg="#57d99a")
+        except ValueError:
+            self.status.configure(text="Completa API ID, API HASH y teléfono antes de guardar.", fg="#ff7777")
+        except Exception as exc:
+            self.status.configure(text=f"No se pudo guardar la plantilla cifrada: {exc}", fg="#ff7777")
+
+    def _restore_control_bot_config(self) -> None:
+        if load_control_bot_config is None:
+            return
+        try:
+            self.control_config = load_control_bot_config()
+        except Exception as exc:
+            self.control_status.configure(text=f"No pude abrir el acceso del control remoto: {exc}", fg="#ff7777")
+            return
+        if self.control_config:
+            self.control_status.configure(text="Bot de control guardado cifrado en este usuario de Windows.")
+
+    def _start_saved_control_bot(self) -> None:
+        if not self.control_config:
+            return
+        token = self.control_config["token"]
+        user_id = self.control_config["authorized_user_id"]
+        pairing_code = secrets.token_urlsafe(9) if user_id is None else None
+        self._start_control_bot_service(token, user_id, pairing_code)
+
+    def toggle_control_bot(self) -> None:
+        if self.control_task and not self.control_task.done():
+            if not messagebox.askyesno(
+                "Desvincular control remoto",
+                "Se detendrá el bot de control y se eliminará su token guardado en este PC. ¿Continuar?",
+            ):
+                return
+            if delete_control_bot_config:
+                try:
+                    delete_control_bot_config()
+                except Exception as exc:
+                    self.control_status.configure(text=f"No pude borrar el token cifrado: {exc}", fg="#ff7777")
+                    return
+            self.control_task.cancel()
+            self.control_task = None
+            self.control_bot = None
+            self.control_config = None
+            self.control_bot_button.configure(text="VINCULAR BOT")
+            self.control_status.configure(text="Control remoto detenido y desvinculado.", fg="#e0a34a")
+            return
+        if self.control_config and (
+            self.control_task is None or self.control_task.done()
+        ):
+            retry = self.control_task is None or messagebox.askyesno(
+                "Control remoto detenido",
+                "¿Reintentar el bot? Pulsa No para eliminar el token guardado en este PC.",
+            )
+            if retry:
+                user_id = self.control_config["authorized_user_id"]
+                pairing_code = secrets.token_urlsafe(9) if user_id is None else None
+                self._start_control_bot_service(
+                    self.control_config["token"], user_id, pairing_code,
+                )
+            else:
+                try:
+                    if delete_control_bot_config:
+                        delete_control_bot_config()
+                except Exception as exc:
+                    self.control_status.configure(text=f"No pude borrar el token cifrado: {exc}", fg="#ff7777")
+                    return
+                self.control_config = None
+                self.control_task = None
+                self.control_bot = None
+                self.control_bot_button.configure(text="VINCULAR BOT")
+                self.control_status.configure(text="Control remoto desvinculado.", fg="#e0a34a")
+            return
+
+        token = self.control_token_entry.get().strip()
+        if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", token):
+            messagebox.showwarning("Token inválido", "Pega el token completo generado por @BotFather.")
+            return
+        if save_control_bot_config is None:
+            messagebox.showerror("No disponible", "El token cifrado del control remoto requiere Windows y DPAPI.")
+            return
+        pairing_code = secrets.token_urlsafe(9)
+        try:
+            save_control_bot_config(token, None)
+            self.control_config = {"token": token, "authorized_user_id": None}
+        except Exception as exc:
+            self.control_status.configure(text=f"No pude guardar el token cifrado: {exc}", fg="#ff7777")
+            return
+        self.control_token_entry.delete(0, "end")
+        self._start_control_bot_service(token, None, pairing_code)
+
+    def _start_control_bot_service(
+        self, token: str, authorized_user_id: int | None, pairing_code: str | None,
+    ) -> None:
+        if self.loop is None:
+            self.control_status.configure(text="El servicio de eventos aún no está listo. Intenta de nuevo.", fg="#ff7777")
+            self.root.after(
+                200,
+                lambda: self._start_control_bot_service(token, authorized_user_id, pairing_code),
+            )
+            return
+        self.control_bot = TelegramControlBot(
+            token=token,
+            dispatch=self._dispatch_control_request,
+            on_status=lambda text: self.events.put(("control_status", text)),
+            on_paired=self._save_paired_control_bot,
+            authorized_user_id=authorized_user_id,
+            pairing_code=pairing_code,
+        )
+        self.control_task = asyncio.run_coroutine_threadsafe(self.control_bot.run(), self.loop)
+        self.control_bot_button.configure(text="DETENER Y DESVINCULAR")
+        if pairing_code:
+            self.control_status.configure(
+                text=f"Abre el chat privado del bot y envía /pair {pairing_code} (válido 10 minutos).",
+                fg="#e0a34a",
+            )
+        else:
+            self.control_status.configure(text="Conectando el control remoto…", fg="#e0a34a")
+
+    def _save_paired_control_bot(self, token: str, user_id: int) -> None:
+        if save_control_bot_config is None:
+            raise RuntimeError("No está disponible el almacenamiento cifrado de Windows.")
+        save_control_bot_config(token, user_id)
+        self.events.put(("control_paired", user_id))
+
+    def _dispatch_control_request(self, action: str, data: dict) -> concurrent.futures.Future:
+        future: concurrent.futures.Future = concurrent.futures.Future()
+        self.events.put(("control_request", {"action": action, "data": data, "future": future}))
+        return future
+
+    def _handle_control_request(self, action: str, data: dict) -> dict:
+        if action == "daily_report":
+            report_date = str(data.get("date") or "")
+            try:
+                report = self.trade_history.daily_report_data(report_date)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                return {"ok": False, "text": f"No se pudo leer el historial diario: {exc}"}
+            return {"ok": True, "report": report}
+        if action == "status":
+            selected_indices = self.group_listbox.curselection()
+            selected_names = [self.dialogs[index].name for index in selected_indices]
+            groups = ", ".join(selected_names[:10]) or "ninguno"
+            if len(selected_names) > 10:
+                groups += f" y {len(selected_names) - 10} más"
+            connected = bool(self.client and self.client.is_connected())
+            operation = (self.visionarios_manager.active_summary()
+                         if self.visionarios_manager else "Gestor Visionarios no disponible")
+            return {"text": (
+                f"Telegram: {'conectado' if connected else 'desconectado'}\n"
+                f"Lectura: {'activa' if self.listener_active else 'detenida'}\n"
+                f"Grupos seleccionados: {groups}\n"
+                f"Copia DEMO: {'armada' if self.copy_armed else 'pausada'}\n"
+                f"Símbolo/lote: {self.trade_symbol_var.get()} / {self.trade_volume_var.get()}\n"
+                f"Operación: {operation}"
+            )}
+        if action == "trade_details":
+            return {"text": self.visionarios_manager.active_summary()
+                    if self.visionarios_manager else "Gestor Visionarios no disponible."}
+        if action == "scheduled_signals":
+            signals = self.visionarios_manager.pending_rows() if self.visionarios_manager else []
+            return {"ok": True, "signals": signals, "text": f"Señales programadas: {len(signals)}."}
+        if action == "cancel_scheduled_signal":
+            session_key = str(data.get("session_key") or "")
+            result = self.visionarios_manager.cancel_pending_session(session_key) if self.visionarios_manager else "Gestor Visionarios no disponible."
+            return {"ok": "Cancelé" in result, "text": result}
+        if action == "cancel_all_scheduled_signals":
+            result = self.visionarios_manager.cancel_all_pending() if self.visionarios_manager else "Gestor Visionarios no disponible."
+            return {"ok": "Cancelé" in result, "text": result}
+        if action == "recent_messages":
+            messages = getattr(self, "message_data", [])[-10:]
+            if not messages:
+                return {"text": "Todavía no hay mensajes recibidos en esta sesión del lector."}
+            lines = ["Últimos mensajes recibidos:"]
+            for message in messages:
+                if message.get("tp_hit"):
+                    summary = f"TP{message['tp_hit']} HIT"
+                elif message.get("signal"):
+                    signal = message["signal"]
+                    targets = _format_signal_targets(signal) or str(signal["tp"])
+                    stop = signal.get("entry_sl", signal.get("sl", "—"))
+                    entry = signal.get("entry", signal.get("entry_low", "—"))
+                    summary = f"{signal['direction']} · entrada {entry} · TP {targets} · SL {stop}"
+                elif message.get("sticker_action"):
+                    summary = f"Sticker {message['sticker_action']}"
+                else:
+                    summary = (message.get("text") or "[mensaje sin texto]").replace("\n", " ")[:120]
+                lines.append(f"{message['date']} [{message['chat_name']}]: {summary}")
+            return {"text": "\n".join(lines)[:3800]}
+        if action == "trade_history":
+            page = max(0, int(data.get("page", 0)))
+            page_size = 6
+            entries, total = self.trade_history.list_recent(
+                limit=page_size, offset=page * page_size,
+            )
+            return {
+                "entries": entries,
+                "page": page,
+                "page_size": page_size,
+                "has_more": (page + 1) * page_size < total,
+            }
+        if action == "balance":
+            return {"summary": self.trade_history.get_balance_summary()}
+        if action == "balance_history":
+            page = max(0, int(data.get("page", 0)))
+            page_size = 7
+            entries, total = self.trade_history.list_balance_history(
+                limit=page_size, offset=page * page_size,
+            )
+            return {
+                "entries": entries,
+                "page": page,
+                "page_size": page_size,
+                "has_more": (page + 1) * page_size < total,
+                "initialized": self.trade_history.get_balance_summary() is not None,
+            }
+        if action == "reading_state":
+            selected_indices = self.group_listbox.curselection()
+            return {
+                "active": self.listener_active,
+                "connected": bool(self.client and self.client.is_connected()),
+                "selected": [self.dialogs[index].name for index in selected_indices],
+            }
+        if action == "groups_state":
+            selected = set(self.group_listbox.curselection())
+            return {
+                "connected": bool(self.client and self.client.is_connected()),
+                "active": self.listener_active,
+                "groups": [
+                    {"name": dialog.name, "selected": index in selected}
+                    for index, dialog in enumerate(self.dialogs)
+                ],
+            }
+        if action == "toggle_group":
+            if self.listener_active:
+                return {"text": "Detén la lectura antes de cambiar los grupos."}
+            index = int(data.get("index", -1))
+            if index < 0 or index >= len(self.dialogs):
+                return {"text": "Ese grupo ya no está disponible. Actualiza la lista desde la ventana."}
+            selected = set(self.group_listbox.curselection())
+            if index in selected:
+                self.group_listbox.selection_clear(index)
+                text = f"Grupo quitado: {self.dialogs[index].name}"
+            else:
+                self.group_listbox.selection_set(index)
+                text = f"Grupo seleccionado: {self.dialogs[index].name}"
+            self.selected_dialogs = [self.dialogs[i] for i in self.group_listbox.curselection()]
+            return {"text": text}
+        if action == "toggle_listener":
+            if not self.client or not self.client.is_connected():
+                return {"text": "Conecta primero la cuenta de Telegram desde OroTelegram."}
+            if self.listener_active:
+                busy = bool(self.visionarios_manager and self.visionarios_manager.is_busy)
+                if busy and not data.get("confirmed"):
+                    return {
+                        "confirmation": "stop",
+                        "text": "Hay una secuencia activa o una entrada pendiente. Dejaré de leer Telegram; el control de TP y Crucero seguirá activo mientras OroTelegramV2 permanezca abierto.",
+                    }
+                asyncio.run_coroutine_threadsafe(self._stop_listener(), self.loop)
+                return {"text": "Deteniendo la lectura. La supervisión de las operaciones actuales continuará mientras OroTelegramV2 esté abierto."}
+            indices = self.group_listbox.curselection()
+            if not indices:
+                return {"text": "Selecciona primero uno o varios grupos desde el módulo Grupos."}
+            self.selected_dialogs = [self.dialogs[index] for index in indices]
+            asyncio.run_coroutine_threadsafe(self._start_listener(), self.loop)
+            return {"text": "Iniciando lectura para los grupos seleccionados."}
+        if action == "copy_state":
+            sequence = self.visionarios_manager.active_summary() if self.visionarios_manager else "Gestor no disponible"
+            return {
+                "armed": self.copy_armed,
+                "symbol": self.trade_symbol_var.get(),
+                "volume": self.trade_volume_var.get(),
+                "sequence": sequence,
+            }
+        if action == "arm_copy":
+            if self.copy_armed:
+                return {"ok": True, "text": "La copia ya está armada."}
+            success, result = self._arm_copy()
+            return {"ok": success, "text": result}
+        if action == "pause_copy":
+            return {"text": self._pause_copy()}
+        if action == "set_volume":
+            if self.copy_armed:
+                return {"text": "Pausa la copia antes de cambiar el lote."}
+            try:
+                volume = float(str(data.get("value", "")).replace(",", "."))
+                if not math.isfinite(volume) or volume <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return {"text": "Lote no válido. Usa un número mayor que 0, por ejemplo /lot 0.01."}
+            self.trade_volume_var.set(f"{volume:g}")
+            self.active_trade_volume = volume
+            return {"text": f"Lote por orden actualizado a {volume:g}. Se validará con MT5 al armar la copia."}
+        if action == "set_symbol":
+            if self.copy_armed:
+                return {"text": "Pausa la copia antes de cambiar el símbolo."}
+            symbol = str(data.get("value", "")).strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,32}", symbol):
+                return {"text": "Símbolo no válido. Ejemplo: /symbol XAUUSD-VIP."}
+            self.trade_symbol_var.set(symbol)
+            self.active_trade_symbol = symbol
+            return {"text": f"Símbolo actualizado a {symbol}. Se validará con MT5 al armar la copia."}
+        return {"text": "Acción no reconocida."}
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self.loop = loop
+        if self.visionarios_manager and self.visionarios_manager.is_busy:
+            self.mt5_monitor_task = loop.create_task(self._poll_market_tp_loop())
+        loop.run_forever()
+
+    def connect(self) -> None:
+        if TelegramClient is None:
+            messagebox.showerror("Falta Telethon", "Ejecuta setup.ps1 para instalar los componentes de Telegram.")
+            return
+        try:
+            api_id = int(self.api_id.get().strip())
+            api_hash = self.api_hash.get().strip()
+            phone = self.phone.get().strip()
+            if not api_hash or not phone:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Datos incompletos", "Escribe el API ID, API HASH y tu teléfono con prefijo internacional.")
+            return
+        self.auth_button.configure(state="disabled", text="CONECTANDO…")
+        if self.loop is None:
+            self.auth_button.configure(state="normal", text="CONECTAR TELEGRAM")
+            self.status.configure(text="Preparando conexión… intenta de nuevo en un momento", fg="#e0a34a")
+            return
+        asyncio.run_coroutine_threadsafe(self._connect_async(api_id, api_hash, phone), self.loop)
+
+    def start_qr_login(self) -> None:
+        if TelegramClient is None or qrcode is None or ImageTk is None:
+            messagebox.showerror("Falta el componente QR", "Cierra OroTelegramV2 y vuelve a ejecutar setup.ps1 para instalar el lector QR.")
+            return
+        try:
+            api_id = int(self.api_id.get().strip())
+            api_hash = self.api_hash.get().strip()
+            if not api_hash:
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Datos incompletos", "Escribe el API ID y API HASH de tu aplicación Telegram.")
+            return
+        self.qr_button.configure(state="disabled", text="PREPARANDO QR…")
+        if self.loop is None:
+            self.qr_button.configure(state="normal", text="INICIAR CON QR")
+            return
+        asyncio.run_coroutine_threadsafe(self._qr_login_async(api_id, api_hash), self.loop)
+
+    async def _qr_login_async(self, api_id: int, api_hash: str) -> None:
+        try:
+            if self.client is None:
+                self.client = TelegramClient(str(SESSION_FILE), api_id, api_hash)
+                await self.client.connect()
+            if await self.client.is_user_authorized():
+                await self._load_dialogs()
+                return
+            qr_login = await self.client.qr_login()
+            self.events.put(("qr", qr_login.url))
+            while True:
+                try:
+                    await qr_login.wait()
+                    await self._load_dialogs()
+                    return
+                except asyncio.TimeoutError:
+                    qr_login = await qr_login.recreate()
+                    self.events.put(("qr", qr_login.url))
+        except SessionPasswordNeededError:
+            self.events.put(("prompt", {
+                "message": "Confirma el acceso en Telegram y luego ingresa tu contraseña de verificación en dos pasos.",
+                "kind": "password",
+            }))
+        except Exception as exc:
+            self.events.put(("error", f"No se pudo iniciar con QR: {exc}"))
+
+    async def _connect_async(self, api_id: int, api_hash: str, phone: str) -> None:
+        try:
+            self.client = TelegramClient(str(SESSION_FILE), api_id, api_hash)
+            await self.client.connect()
+            if not await self.client.is_user_authorized():
+                sent = await self.client.send_code_request(phone)
+                delivery = self._code_delivery(sent)
+                self.events.put(("prompt", {
+                    "message": f"Telegram solicitó el código por: {delivery}. Revisa esa app o bandeja.",
+                    "kind": "code",
+                }))
+                self.phone_value = phone
+                return
+            await self._load_dialogs()
+        except Exception as exc:
+            self.events.put(("error", f"No se pudo conectar: {exc}"))
+
+    def submit_prompt(self) -> None:
+        value = self.prompt.get().strip()
+        if not value:
+            return
+        self.prompt.delete(0, "end")
+        self.prompt_button.configure(state="disabled", text="VALIDANDO…")
+        asyncio.run_coroutine_threadsafe(self._complete_auth(value), self.loop)
+
+    async def _complete_auth(self, value: str) -> None:
+        try:
+            if self.pending_password:
+                await self.client.sign_in(password=value)
+                await self._load_dialogs()
+            else:
+                await self.client.sign_in(phone=self.phone_value, code=value)
+                await self._load_dialogs()
+        except SessionPasswordNeededError:
+            self.events.put(("prompt", {
+                "message": "La cuenta tiene verificación en dos pasos; ingresa tu contraseña.",
+                "kind": "password",
+            }))
+        except Exception as exc:
+            error_name = exc.__class__.__name__
+            if error_name == "PhoneCodeInvalidError":
+                self.events.put(("code_invalid", None))
+            elif error_name == "PhoneCodeExpiredError":
+                self.events.put(("code_expired", None))
+            else:
+                self.events.put(("auth_error", f"No se completó el acceso: {exc}"))
+
+    @staticmethod
+    def _code_delivery(sent) -> str:
+        code_type = sent.type.__class__.__name__
+        if code_type == "SentCodeTypeApp":
+            return "mensaje de servicio dentro de Telegram en otra sesión abierta"
+        if code_type == "SentCodeTypeSms":
+            return "SMS"
+        if code_type == "SentCodeTypeEmailCode":
+            return "correo electrónico configurado en Telegram"
+        if code_type == "SentCodeTypeCall":
+            return "llamada telefónica"
+        return "el método indicado por Telegram (revisa Telegram y el teléfono)"
+
+    def resend_code(self) -> None:
+        self.resend_button.configure(state="disabled", text="SOLICITANDO…")
+        asyncio.run_coroutine_threadsafe(self._resend_code_async(), self.loop)
+
+    async def _resend_code_async(self) -> None:
+        try:
+            sent = await self.client.send_code_request(self.phone_value)
+            delivery = self._code_delivery(sent)
+            self.events.put(("prompt", {
+                "message": f"Se solicitó un código nuevo por: {delivery}. Usa el más reciente.",
+                "kind": "code",
+            }))
+        except Exception as exc:
+            self.events.put(("resend_error", f"Telegram no permitió solicitar otro código: {exc}"))
+
+    def toggle_copy(self) -> None:
+        if self.copy_armed:
+            self._pause_copy()
+            return
+        success, result = self._arm_copy()
+        if not success:
+            self.trade_status.configure(text=result, fg="#ff7777")
+            if not self.listener_active or not self.selected_dialogs:
+                messagebox.showinfo("Lector detenido", result)
+            elif self.trade_executor is None:
+                messagebox.showerror("MT5 no disponible", result)
+
+    def _pending_signal_rows(self) -> list[dict]:
+        return self.visionarios_manager.pending_rows() if self.visionarios_manager else []
+
+    def show_scheduled_signals(self) -> None:
+        if self.trade_executor is None:
+            return
+        existing = getattr(self, "scheduled_signals_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            self._refresh_scheduled_signals()
+            return
+        window = tk.Toplevel(self.root)
+        self.scheduled_signals_window = window
+        window.title("Señales programadas")
+        window.geometry("900x390")
+        window.minsize(700, 300)
+        window.configure(bg="#10151b")
+        tk.Label(
+            window,
+            text="Órdenes pendientes colocadas en MT5 para Visionarios VIP o Prueba Alertas.",
+            bg="#10151b", fg="#cbd5df", anchor="w", wraplength=850,
+        ).pack(fill="x", padx=12, pady=(12, 8))
+        columns = ("group", "side", "symbol", "entry", "sl", "tp", "created")
+        tree = ttk.Treeview(window, columns=columns, show="headings", selectmode="browse")
+        self.scheduled_signals_tree = tree
+        for key, title, width in (
+            ("group", "GRUPO", 190), ("side", "DIRECCIÓN", 85),
+            ("symbol", "PAR", 90), ("entry", "RANGO DE ENTRADA", 140),
+            ("sl", "SL", 75), ("tp", "TP1 / TP2 / TP3", 180),
+            ("created", "HORA", 75),
+        ):
+            tree.heading(key, text=title)
+            tree.column(key, width=width, anchor="w" if key in {"group", "tp"} else "center")
+        tree.pack(fill="both", expand=True, padx=12)
+        status = tk.Label(window, text="", bg="#10151b", fg="#e0a34a", anchor="w")
+        self.scheduled_signals_status = status
+        status.pack(fill="x", padx=12, pady=(6, 2))
+        actions = tk.Frame(window, bg="#10151b")
+        actions.pack(fill="x", padx=12, pady=(5, 12))
+        tk.Button(actions, text="ACTUALIZAR", command=self._refresh_scheduled_signals,
+                  bg="#344454", fg="white", relief="flat", padx=10, pady=6).pack(side="left")
+        tk.Button(actions, text="DEJAR EN ESPERA", command=window.destroy,
+                  bg="#344454", fg="white", relief="flat", padx=10, pady=6).pack(side="left", padx=6)
+        tk.Button(actions, text="CANCELAR SELECCIONADA", command=self._cancel_selected_scheduled_signal,
+                  bg="#8d3540", fg="white", relief="flat", padx=10, pady=6).pack(side="left", padx=6)
+        tk.Button(actions, text="CANCELAR TODAS", command=self._cancel_all_scheduled_signals,
+                  bg="#6f2c34", fg="white", relief="flat", padx=10, pady=6).pack(side="left")
+        self._apply_theme_to(window, register=True)
+        window.protocol("WM_DELETE_WINDOW", window.destroy)
+        self._refresh_scheduled_signals()
+
+    def _refresh_scheduled_signals(self) -> None:
+        window = getattr(self, "scheduled_signals_window", None)
+        tree = getattr(self, "scheduled_signals_tree", None)
+        if window is None or tree is None or not window.winfo_exists():
+            return
+        pending_refresh = getattr(self, "_scheduled_refresh_after", None)
+        if pending_refresh:
+            try:
+                window.after_cancel(pending_refresh)
+            except tk.TclError:
+                pass
+            self._scheduled_refresh_after = None
+        selected = tree.selection()
+        for item in tree.get_children():
+            tree.delete(item)
+        rows = self._pending_signal_rows()
+        for row in rows:
+            tree.insert("", "end", iid=str(row["chat_id"]), values=(
+                row["group"], row["side"], row["symbol"], row["entry"],
+                row["sl"], row["tp"], row["created"],
+            ))
+        status = getattr(self, "scheduled_signals_status", None)
+        if status is not None:
+            status.configure(text=(
+                f"{len(rows)} entrada(s) pendiente(s) de activación en MT5."
+                if rows else "No hay señales programadas esperando entrada."
+            ))
+        for item in selected:
+            if tree.exists(item):
+                tree.selection_set(item)
+        self._scheduled_refresh_after = window.after(1200, self._refresh_scheduled_signals)
+
+    def _cancel_selected_scheduled_signal(self) -> None:
+        tree = getattr(self, "scheduled_signals_tree", None)
+        if tree is None or not tree.selection():
+            messagebox.showinfo("Selecciona una señal", "Elige primero la señal programada que quieres cancelar.", parent=self.scheduled_signals_window)
+            return
+        if not messagebox.askyesno("Cancelar señal programada", "¿Cancelar esta entrada pendiente? No se abrirá si el precio vuelve al rango.", parent=self.scheduled_signals_window):
+            return
+        result = (self.visionarios_manager.cancel_pending_session(tree.selection()[0])
+                  if self.visionarios_manager else "Gestor Visionarios no disponible.")
+        self.scheduled_signals_status.configure(text=result or "La señal ya no estaba pendiente.")
+        self.trade_status.configure(text=result or "La señal ya no estaba pendiente.", fg="#e0a34a")
+        self._refresh_scheduled_signals()
+
+    def _cancel_all_scheduled_signals(self) -> None:
+        rows = self._pending_signal_rows()
+        if not rows:
+            self._refresh_scheduled_signals()
+            return
+        if not messagebox.askyesno("Cancelar todas", f"¿Cancelar las {len(rows)} entradas pendientes? No se abrirán aunque el precio vuelva a sus rangos.", parent=self.scheduled_signals_window):
+            return
+        result = (self.visionarios_manager.cancel_all_pending()
+                  if self.visionarios_manager else "Gestor Visionarios no disponible.")
+        self.scheduled_signals_status.configure(text=result or "No quedan señales pendientes.")
+        self.trade_status.configure(text=result or "No quedan señales pendientes.", fg="#e0a34a")
+        self._refresh_scheduled_signals()
+
+    def _pause_copy(self) -> str:
+        self.copy_armed = False
+        self.trade_button.configure(text="ACTIVAR COPIA DEMO", bg="#197a55")
+        self.trade_symbol_entry.configure(state="normal")
+        self.trade_volume_entry.configure(state="normal")
+        suffix = (" · las posiciones y órdenes MT5 existentes siguen bajo gestión"
+                  if self.visionarios_manager and self.visionarios_manager.is_busy else "")
+        result = f"COPIA PAUSADA{suffix}"
+        self.trade_status.configure(text=result, fg="#e0a34a")
+        return result
+
+    def _arm_copy(self) -> tuple[bool, str]:
+        if not self.listener_active or not self.selected_dialogs:
+            return False, "Conecta Telegram, selecciona uno o varios grupos de prueba e inicia la lectura antes de activar la copia."
+        if self.trade_executor is None:
+                return False, "Falta el módulo de ejecución. Revisa la instalación de OroTelegramV2."
+        try:
+            # Preserve the exact symbol name and casing configured by the broker.
+            symbol = self.trade_symbol_var.get().strip()
+            volume = float(self.trade_volume_var.get().strip().replace(",", "."))
+            if not symbol or volume <= 0:
+                raise ValueError
+            status = self.trade_executor.inspect_demo(symbol, volume)
+        except Exception as exc:
+            return False, str(exc)
+        self.trade_symbol_var.set(symbol)
+        self.active_trade_symbol = symbol
+        self.active_trade_volume = volume
+        self.copy_armed = True
+        self.copy_armed_at = datetime.now(timezone.utc)
+        self.trade_symbol_entry.configure(state="disabled")
+        self.trade_volume_entry.configure(state="disabled")
+        self.trade_button.configure(text="PAUSAR COPIA", bg="#8d3540")
+        result = f"{status} · COPIA DEMO ARMADA · lote por orden {volume:g}"
+        self.trade_status.configure(text=result, fg="#57d99a")
+        return True, result
+
+    async def _load_dialogs(self) -> None:
+        self.dialogs = []
+        async for dialog in self.client.iter_dialogs():
+            if dialog.is_group or dialog.is_channel:
+                self.dialogs.append(dialog)
+        self.events.put(("connected", [(d.name, d.id) for d in self.dialogs]))
+
+    def toggle_listener(self) -> None:
+        if self.listener_active:
+            has_visionarios = bool(self.visionarios_manager and self.visionarios_manager.is_busy)
+            if has_visionarios:
+                proceed = messagebox.askyesno(
+                    "Secuencia de MT5 en curso",
+                    "Si detienes la lectura, dejarán de recibirse mensajes nuevos. La supervisión de las operaciones actuales continuará mientras OroTelegramV2 permanezca abierto. ¿Detener la lectura?",
+                )
+                if not proceed:
+                    return
+            asyncio.run_coroutine_threadsafe(self._stop_listener(), self.loop)
+        else:
+            indices = self.group_listbox.curselection()
+            if not indices:
+                messagebox.showinfo("Selecciona grupos", "Elige uno o varios grupos o canales que publican las señales.")
+                return
+            self.selected_dialogs = [self.dialogs[index] for index in indices]
+            asyncio.run_coroutine_threadsafe(self._start_listener(), self.loop)
+
+    async def _start_listener(self) -> None:
+        if self.listener_active or not self.selected_dialogs:
+            return
+        self.telegram_update_lock = asyncio.Lock()
+
+        def make_message_handler(dialog):
+            target_id = int(dialog.id)
+            chat_name = dialog.name
+
+            async def process_message(event, is_edit=False):
+                msg = event.message
+                text = msg.message or ""
+                document = getattr(msg, "document", None)
+                if not text.strip() and _is_tgs_sticker(document):
+                    return
+                media_path = ""
+                media_kind = ""
+                is_sticker = False
+                document_id = getattr(document, "id", None)
+                sticker_action = None
+                sticker_error = None
+
+                if msg.media:
+                    try:
+                        downloaded = await self.client.download_media(msg, file=str(MEDIA_DIR))
+                        media_path = str(downloaded) if downloaded else ""
+                    except Exception:
+                        media_path = "No se pudo guardar el medio"
+                    is_sticker = _is_sticker_media(document, media_path)
+                    media_kind = "sticker" if is_sticker else ""
+                    if is_sticker and media_path and media_path != "No se pudo guardar el medio":
+                        try:
+                            sticker_action = await asyncio.to_thread(
+                                recognize_sticker_action, media_path, document_id,
+                            )
+                        except (OSError, ValueError) as exc:
+                            sticker_error = str(exc)
+
+                tp_hit = extract_text_tp_hit(text)
+                if tp_hit is None and sticker_action and sticker_action.startswith("TP"):
+                    tp_hit = int(sticker_action[2:])
+                visionarios_mode = uses_visionarios_strategy(chat_name)
+                vision_signal = parse_visionarios_signal(text) if visionarios_mode else None
+                # OroTelegramV2 trades only the two requested sources. Legacy
+                # provider parsers remain out of the execution path here.
+                signal = None
+                alert_direction = None
+                text_direction = (signal or {}).get("direction") or alert_direction
+                if vision_signal:
+                    text_direction = vision_signal.get("direction")
+                history_direction = text_direction or (
+                    sticker_action if sticker_action in {"BUY", "SELL"} else None
+                )
+                if visionarios_mode:
+                    history_direction = vision_signal.get("direction") if vision_signal else None
+                else:
+                    history_direction = None
+                signal_conflict = False
+                if sticker_action in {"BUY", "SELL"}:
+                    if text_direction and text_direction != sticker_action:
+                        signal_conflict = True
+                        signal = None
+                        alert_direction = None
+                        sticker_error = "La dirección del sticker contradice el texto; no ejecuté la señal."
+                    else:
+                        alert_direction = sticker_action
+                elif tp_hit is not None:
+                    signal = None
+                    alert_direction = None
+                    history_direction = None
+
+                chat_id = int(event.chat_id or target_id)
+                operation_mode = (
+                    self._group_operation_mode(chat_id)
+                    if visionarios_mode else "read_only"
+                )
+                profile = self.group_rules.get("groups", {}).get(str(chat_id), {})
+                if visionarios_mode:
+                    # V2 uses its dedicated signal grammar and price manager;
+                    # old per-message rules and sticker actions cannot override it.
+                    rule_result = {"status": "unconfigured", "rule": None}
+                    custom_profile_active = False
+                    routed = {
+                        "signal": None, "alert_direction": None, "tp_hit": None,
+                        "history_direction": None, "signal_conflict": False,
+                        "sticker_error": sticker_error, "action": None,
+                        "source": None, "conflict": False,
+                    }
+                else:
+                    rule_result = resolve_rules(
+                        profile,
+                        text,
+                        media_path if is_sticker and media_path != "No se pudo guardar el medio" else None,
+                    )
+                    custom_profile_active = bool(profile.get("active"))
+                    routed = _route_group_rule(
+                        custom_profile_active,
+                        rule_result,
+                        signal,
+                        text,
+                        alert_direction,
+                        tp_hit,
+                        history_direction,
+                        signal_conflict,
+                        sticker_error,
+                    )
+                signal = vision_signal if visionarios_mode else routed["signal"]
+                alert_direction = None if visionarios_mode else routed["alert_direction"]
+                provider_orders = _provider_order_count(chat_name)
+                if not visionarios_mode and provider_orders == 2 and signal:
+                    targets = list(signal.get("tp") or [])
+                    has_third_target = len(targets) > 2 and (
+                        targets[2] is not None or signal.get("tp3_open")
+                    )
+                    signal["order_count"] = 3 if has_third_target else 2
+                    if not has_third_target and len(targets) >= 2:
+                        signal["tp"] = targets[:2]
+                tp_hit = routed["tp_hit"]
+                history_direction = (
+                    (vision_signal or {}).get("direction") if visionarios_mode
+                    else routed["history_direction"]
+                )
+                signal_conflict = False if visionarios_mode else routed["signal_conflict"]
+                sticker_error = routed["sticker_error"]
+                custom_action = routed["action"]
+                custom_source = routed["source"]
+                configuration_conflict = routed["conflict"]
+
+                self.events.put(("message", {
+                    "date": msg.date.astimezone().strftime("%H:%M:%S") if msg.date else datetime.now().strftime("%H:%M:%S"),
+                    "text": text,
+                    "media": media_kind,
+                    "path": media_path,
+                    "is_sticker": is_sticker,
+                    "document_id": document_id,
+                    "sticker_action": sticker_action,
+                    "sticker_error": sticker_error,
+                    "tp_hit": tp_hit,
+                    "signal": signal,
+                    "visionarios_signal": vision_signal,
+                    "id": msg.id,
+                    "chat_id": chat_id,
+                    "chat_name": chat_name,
+                    "operation_mode": operation_mode,
+                    "configuration_status": rule_result["status"],
+                    "configuration_action": custom_action,
+                    "configuration_source": custom_source,
+                    "configuration_scope": (rule_result.get("rule") or {}).get("scope"),
+                    "configuration_active": custom_profile_active,
+                    "configuration_conflict": configuration_conflict,
+                }))
+                if configuration_conflict and not visionarios_mode:
+                    self.events.put((
+                        "trade_status",
+                        f"CONFLICTO DE REGLAS · {chat_name}: no se ejecutó el mensaje.",
+                    ))
+                reply_object = getattr(msg, "reply_to", None)
+                reply_to_message_id = getattr(reply_object, "reply_to_msg_id", None)
+                if is_edit and visionarios_mode and not vision_signal and self.visionarios_manager:
+                    edited_direction = (
+                        "BUY" if re.search(r"\b(?:BUY|COMPRA|COMPRAR)\b", text, re.I)
+                        else "SELL" if re.search(r"\b(?:SELL|VENTA|VENDER)\b", text, re.I)
+                        else None
+                    )
+                    edit_result = await asyncio.to_thread(
+                        self.visionarios_manager.handle_incomplete_edit,
+                        chat_id, chat_name, int(msg.id), edited_direction,
+                    )
+                    if edit_result:
+                        self.events.put(("trade_status", edit_result))
+                if visionarios_mode and operation_mode != "read_only" and self.visionarios_manager:
+                    cancel_result = self.visionarios_manager.cancel_text(
+                        chat_id, chat_name, text, reply_to=reply_to_message_id,
+                    )
+                    if cancel_result:
+                        self.events.put(("trade_status", cancel_result))
+                        return
+                if not visionarios_mode and tp_hit and operation_mode == "read_only":
+                    self.events.put((
+                        "trade_status",
+                        f"SOLO LECTURA · TP{tp_hit} detectado en {chat_name}; MT5 no se modificó.",
+                    ))
+                if visionarios_mode and not vision_signal:
+                    target_update = parse_target_update(text)
+                    levels_only = not re.search(r"\b(?:ENTRADA|ENTRY|REENTRADA|SL|STOP\s*LOSS)\b", text, re.I)
+                    update_direction = (
+                        "BUY" if re.search(r"\b(?:BUY|COMPRA|COMPRAR)\b", text, re.I)
+                        else "SELL" if re.search(r"\b(?:SELL|VENTA|VENDER)\b", text, re.I)
+                        else None
+                    )
+                    if target_update and levels_only and operation_mode != "read_only" and self.visionarios_manager:
+                        reply = getattr(msg, "reply_to", None)
+                        reply_to = getattr(reply, "reply_to_msg_id", None)
+                        result = await asyncio.to_thread(
+                            self.visionarios_manager.update_targets,
+                            chat_id, chat_name, target_update,
+                            reply_to=reply_to, direction=update_direction,
+                        )
+                        if result:
+                            self.events.put(("trade_status", result))
+                if history_direction:
+                    history_signal_id = self._record_signal_history(
+                        msg.date, chat_name, history_direction, chat_id, int(msg.id),
+                    )
+                    result = None
+                    if operation_mode == "read_only":
+                        result = "SOLO LECTURA · mensaje reconocido; no envié órdenes ni gestioné posiciones."
+                    elif (not self.copy_armed and not (
+                            visionarios_mode and is_edit and self.visionarios_manager
+                            and self.visionarios_manager.has_message(chat_id, int(msg.id)))):
+                        result = "Copia DEMO pausada; la señal no se ejecutó."
+                    elif not self.trade_executor:
+                        result = "MT5 no disponible; la señal no se ejecutó."
+                    elif visionarios_mode:
+                        cancel_result = (
+                            self.visionarios_manager.cancel_text(
+                                chat_id, chat_name, text, reply_to=reply_to_message_id,
+                            )
+                            if self.visionarios_manager else None
+                        )
+                        if cancel_result:
+                            result = cancel_result
+                        elif not vision_signal:
+                            result = "VISIONARIOS · mensaje sin señal operativa completa; no abrí órdenes."
+                        elif not self.visionarios_manager:
+                            result = "Gestor Visionarios no disponible; no se ejecutó la señal."
+                        else:
+                            try:
+                                reply = getattr(msg, "reply_to", None)
+                                reply_to = getattr(reply, "reply_to_msg_id", None)
+                                if is_edit:
+                                    result = await asyncio.to_thread(
+                                        self.visionarios_manager.edit_message,
+                                        chat_id, chat_name, int(msg.id), vision_signal,
+                                        self.active_trade_symbol, self.active_trade_volume,
+                                    )
+                                else:
+                                    result = await asyncio.to_thread(
+                                        self.visionarios_manager.submit,
+                                        chat_id, chat_name, int(msg.id), vision_signal,
+                                        self.active_trade_symbol, self.active_trade_volume,
+                                        reply_to=reply_to,
+                                    )
+                            except Exception as exc:
+                                result = f"VISIONARIOS · señal no ejecutada: {exc}"
+                    else:
+                        result = "SOLO LECTURA · OroTelegramV2 solo opera Visionarios VIP y Prueba Alertas."
+                    self._finalize_signal_history(
+                        history_signal_id, result, chat_id, int(msg.id),
+                    )
+                    self.events.put(("trade_status", result))
+
+            async def on_message(event):
+                async with self.telegram_update_lock:
+                    await process_message(event)
+
+            return on_message
+
+        for dialog in self.selected_dialogs:
+            target_id = int(dialog.id)
+            handler = make_message_handler(dialog)
+            self.message_handlers[target_id] = handler
+            self.client.add_event_handler(handler, events.NewMessage(chats=target_id))
+
+            async def on_message_edited(event, expected_chat_id=target_id):
+                async with self.telegram_update_lock:
+                    try:
+                        edited_chat_id = int(event.chat_id or expected_chat_id)
+                    except (TypeError, ValueError):
+                        edited_chat_id = expected_chat_id
+                    edited_id = int(event.message.id)
+                    visionarios_edit = (
+                        uses_visionarios_strategy(next((d.name for d in self.selected_dialogs
+                                                        if int(d.id) == edited_chat_id), ""))
+                        and self.visionarios_manager
+                        and self.visionarios_manager.has_message(edited_chat_id, edited_id)
+                    )
+                    if visionarios_edit:
+                        await process_message(event, is_edit=True)
+
+            self.edited_handlers[target_id] = on_message_edited
+            self.client.add_event_handler(
+                on_message_edited, events.MessageEdited(chats=target_id),
+            )
+
+        async def on_message_deleted(event):
+            if not self.visionarios_manager:
+                return
+            async with self.telegram_update_lock:
+                deleted_ids = getattr(event, "deleted_ids", ()) or ()
+                try:
+                    deleted_chat_id = event.chat_id
+                except Exception:
+                    deleted_chat_id = None
+                if deleted_chat_id is not None:
+                    try:
+                        deleted_chat_id = int(deleted_chat_id)
+                    except (TypeError, ValueError):
+                        deleted_chat_id = None
+                for deleted_id in deleted_ids:
+                    if deleted_chat_id is not None and self.visionarios_manager:
+                        await asyncio.to_thread(
+                            self.visionarios_manager.delete_message,
+                            deleted_chat_id, int(deleted_id),
+                        )
+
+        self.deletion_handler = on_message_deleted
+        self.client.add_event_handler(on_message_deleted, events.MessageDeleted)
+        try:
+            await self.client.set_receive_updates(True)
+        except Exception as exc:
+            for handler in self.message_handlers.values():
+                self.client.remove_event_handler(handler)
+            self.message_handlers.clear()
+            for handler in self.edited_handlers.values():
+                self.client.remove_event_handler(handler)
+            self.edited_handlers.clear()
+            if self.deletion_handler:
+                self.client.remove_event_handler(self.deletion_handler)
+                self.deletion_handler = None
+            self.events.put(("error", f"No se pudieron activar las actualizaciones de Telegram: {exc}"))
+            return
+        self.listener_active = True
+        if not self.mt5_monitor_task or self.mt5_monitor_task.done():
+            self.mt5_monitor_task = asyncio.create_task(self._poll_market_tp_loop())
+        self.events.put(("listening", [dialog.name for dialog in self.selected_dialogs]))
+
+    async def _poll_market_tp_loop(self) -> None:
+        while (self.listener_active
+               or (self.visionarios_manager and self.visionarios_manager.is_busy)):
+            if self.visionarios_manager:
+                result = await asyncio.to_thread(self.visionarios_manager.poll)
+                if result and result != self.last_market_poll_message:
+                    self.events.put(("trade_status", result))
+                    self.last_market_poll_message = result
+                elif not result:
+                    self.last_market_poll_message = None
+                elif result:
+                    await asyncio.sleep(2.0)
+            await asyncio.sleep(0.6)
+        self.mt5_monitor_task = None
+
+    async def _stop_listener(self) -> None:
+        if self.client:
+            for handler in self.message_handlers.values():
+                self.client.remove_event_handler(handler)
+            for handler in self.edited_handlers.values():
+                self.client.remove_event_handler(handler)
+            if self.deletion_handler:
+                self.client.remove_event_handler(self.deletion_handler)
+        self.message_handlers.clear()
+        self.edited_handlers.clear()
+        self.deletion_handler = None
+        self.telegram_update_lock = None
+        self.listener_active = False
+        # Existing Visionarios positions and MT5 pending orders remain supervised
+        # after Telegram reading stops; the monitor exits when their sessions end.
+        self.events.put(("stopped", None))
+
+    def _drain_events(self) -> None:
+        try:
+            while True:
+                kind, payload = self.events.get_nowait()
+                if kind == "prompt":
+                    self.pending_password = payload["kind"] == "password"
+                    self.prompt.configure(show="•" if self.pending_password else "")
+                    self.prompt.grid()
+                    self.prompt_button.grid()
+                    self.prompt_button.configure(text="VALIDAR CONTRASEÑA" if self.pending_password else "VALIDAR CÓDIGO")
+                    if self.pending_password:
+                        self.resend_button.grid_remove()
+                    else:
+                        self.resend_button.configure(state="normal", text="SOLICITAR OTRO CÓDIGO")
+                        self.resend_button.grid()
+                    self.status.configure(text=payload["message"], fg="#e0a34a")
+                elif kind == "qr":
+                    qr_image = qrcode.make(payload).convert("RGB")
+                    qr_image.thumbnail((190, 190))
+                    self.qr_image_ref = ImageTk.PhotoImage(qr_image)
+                    self.qr_view.configure(image=self.qr_image_ref)
+                    self.qr_view.pack(before=self.workspace, pady=(4, 4))
+                    self.qr_button.configure(state="disabled", text="ESCANEA EL QR")
+                    self.status.configure(text="En Telegram: Ajustes > Dispositivos > Vincular dispositivo; escanea y confirma.", fg="#e0a34a")
+                elif kind == "connected":
+                    names = [name for name, _ in payload]
+                    self.group_listbox.configure(state="normal")
+                    self.group_listbox.delete(0, "end")
+                    for name in names:
+                        self.group_listbox.insert("end", name)
+                    self.listen_button.configure(state="normal")
+                    self.group_modes_button.configure(state="normal")
+                    self.auth_button.configure(state="normal", text="CONECTADO")
+                    self.status.configure(text=f"Cuenta conectada · {len(names)} grupos/canales disponibles", fg="#57d99a")
+                    self.prompt.grid_remove()
+                    self.prompt_button.grid_remove()
+                    self.resend_button.grid_remove()
+                    self.qr_view.pack_forget()
+                    self.qr_button.configure(state="normal", text="INICIAR CON QR")
+                elif kind == "code_invalid":
+                    self.status.configure(text="Telegram rechazó el código. Verifica que uses el más reciente y vuelve a ingresarlo.", fg="#ff7777")
+                    self.auth_button.configure(state="disabled", text="ESPERANDO CÓDIGO")
+                    self.prompt_button.configure(state="normal", text="VALIDAR CÓDIGO")
+                    self.resend_button.configure(state="normal", text="SOLICITAR OTRO CÓDIGO")
+                    self.resend_button.grid()
+                    self.prompt.delete(0, "end")
+                    self.prompt.focus_set()
+                elif kind == "code_expired":
+                    self.status.configure(text="El código venció. Solicita uno nuevo y usa solo el último que llegue.", fg="#ff7777")
+                    self.auth_button.configure(state="disabled", text="ESPERANDO CÓDIGO")
+                    self.prompt_button.configure(state="normal", text="VALIDAR CÓDIGO")
+                    self.resend_button.configure(state="normal", text="SOLICITAR CÓDIGO NUEVO")
+                    self.resend_button.grid()
+                elif kind == "auth_error":
+                    self.status.configure(text=payload, fg="#ff7777")
+                    self.prompt_button.configure(state="normal", text="VALIDAR CONTRASEÑA" if self.pending_password else "VALIDAR CÓDIGO")
+                    self.prompt.focus_set()
+                elif kind == "resend_error":
+                    self.status.configure(text=payload, fg="#ff7777")
+                    self.resend_button.configure(state="normal", text="SOLICITAR OTRO CÓDIGO")
+                elif kind == "listening":
+                    self.listener_active = True
+                    self.group_listbox.configure(state="disabled")
+                    self.listen_button.configure(text="DETENER LECTURA", bg="#8d3540")
+                    self.status.configure(text=f"Leyendo: {', '.join(payload)}", fg="#57d99a")
+                elif kind == "stopped":
+                    self.listener_active = False
+                    self.copy_armed = False
+                    self.trade_button.configure(text="ACTIVAR COPIA DEMO", bg="#197a55")
+                    self.trade_symbol_entry.configure(state="normal")
+                    self.trade_volume_entry.configure(state="normal")
+                    self.group_listbox.configure(state="normal")
+                    self.listen_button.configure(text="INICIAR LECTURA", bg="#197a55")
+                    self.status.configure(text="Lectura detenida; sesión Telegram conectada", fg="#e0a34a")
+                elif kind == "message":
+                    msg = payload
+                    if not _should_show_in_activity(msg):
+                        continue
+                    signal = msg["signal"]
+                    if signal:
+                        direction = signal["direction"]
+                        targets = _format_signal_targets(signal) or str(signal["tp"])
+                        signal_entry = signal.get("entry", signal.get("entry_low", "—"))
+                        signal_sl = signal.get("entry_sl", signal.get("sl", "—"))
+                        entry = (f"{msg['date']}  [{msg['chat_name']}]  SEÑAL {direction}  "
+                                 f"ENTRADA {signal_entry}  TP {targets}  SL {signal_sl}")
+                    elif msg["tp_hit"] and not msg["media"]:
+                        entry = f"{msg['date']}  [{msg['chat_name']}]  TP{msg['tp_hit']} HIT"
+                    elif msg["media"]:
+                        suffix = f"  TP{msg['tp_hit']} ALCANZADO" if msg["tp_hit"] else " recibido"
+                        action = f" · {msg['sticker_action']}" if msg["sticker_action"] else ""
+                        entry = f"{msg['date']}  [{msg['chat_name']}]  {msg['media'].upper()}{suffix}{action}"
+                    else:
+                        short = msg["text"].replace("\n", " ")[:95]
+                        entry = f"{msg['date']}  [{msg['chat_name']}]  {short or '[mensaje vacío]'}"
+                    if msg["sticker_error"]:
+                        entry += " · " + msg["sticker_error"]
+                    _status_label, status_tag = CONFIGURATION_STATUS.get(
+                        msg.get("configuration_status", "unconfigured"),
+                        CONFIGURATION_STATUS["unconfigured"],
+                    )
+                    msg["activity_base_entry"] = entry
+                    msg["activity_entry"] = entry
+                    self.message_data = getattr(self, "message_data", [])
+                    self.message_data.append(msg)
+                    self._activity_counter = getattr(self, "_activity_counter", 0) + 1
+                    item_id = f"activity-{self._activity_counter}"
+                    thumbnail = self._make_activity_image(msg)
+                    tags = (status_tag,)
+                    if msg["sticker_error"] or msg.get("configuration_conflict"):
+                        tags = ("error",)
+                    item_options = {
+                        "text": msg["activity_entry"],
+                        "tags": tags,
+                    }
+                    if thumbnail is not None:
+                        item_options["image"] = thumbnail
+                    self.log.insert("", "end", iid=item_id, **item_options)
+                    self._activity_messages[item_id] = msg
+                    if thumbnail is not None:
+                        self._activity_images[item_id] = thumbnail
+                    self._refresh_activity_filter()
+                    self.log.see(item_id)
+                    if len(self.message_data) > 100:
+                        oldest = next(iter(self._activity_messages), None)
+                        if oldest:
+                            self.log.delete(oldest)
+                            self._activity_filtered_out.discard(oldest)
+                            self._activity_messages.pop(oldest, None)
+                            self._activity_images.pop(oldest, None)
+                        self.message_data.pop(0)
+                elif kind == "trade_status":
+                    result_text = str(payload)
+                    result_parts = [
+                        part.split(": ", 1)[1] if part.startswith("Grupo ") and ": " in part else part
+                        for part in result_text.split(" | ")
+                    ]
+                    success = (bool(result_parts) and all(part.startswith((
+                        "DEMO ·", "TP", "NIVELES CONFIGURADOS", "NIVELES APLICADOS",
+                        "ENTRADA PROGRAMADA", "SL ejecutado", "MT5 ejecutó un SL",
+                        "SEÑAL ELIMINADA · órdenes pendientes canceladas y posiciones cerradas",
+                    )) for part in result_parts)
+                               and not any(word in result_text for word in ("ERROR", "REVISA", "IGNORADO", "FUERA DE ORDEN")))
+                    color = (
+                        "#e0a34a" if result_text.startswith("SOLO LECTURA")
+                        else "#57d99a" if success else "#ff7777"
+                    )
+                    self.trade_status.configure(text=str(payload), fg=color)
+                elif kind == "trade_notification":
+                    event = dict(payload)
+                    if event.get("type") == "entry_cancelled":
+                        reason = str(event.get("reason") or "Entrada programada cancelada.")
+                        self.trade_status.configure(text=reason, fg="#e0a34a")
+                        if getattr(self, "scheduled_signals_window", None) is not None:
+                            self._refresh_scheduled_signals()
+                    try:
+                        self.trade_history.apply_trade_event(event)
+                    except (OSError, sqlite3.Error) as exc:
+                        self.status.configure(
+                            text=f"No pude actualizar el historial de trading: {exc}",
+                            fg="#ff7777",
+                        )
+                    chat_id = event.get("chat_id")
+                    dialog = next(
+                        (item for item in self.dialogs
+                         if chat_id is not None and int(getattr(item, "id", 0)) == int(chat_id)),
+                        None,
+                    )
+                    if dialog is not None:
+                        event["group_name"] = dialog.name
+                    if (event.get("notify_user", True)
+                            and self.control_bot and self.control_task
+                            and not self.control_task.done()
+                            and self.loop and self.loop.is_running()):
+                        asyncio.run_coroutine_threadsafe(
+                            self.control_bot.notify_trade_event(event), self.loop
+                        )
+                elif kind == "history_error":
+                    self.status.configure(text=str(payload), fg="#ff7777")
+                elif kind == "control_status":
+                    self.control_status.configure(text=str(payload), fg="#57d99a" if "vinculado" in str(payload).lower() or "conectado" in str(payload).lower() else "#e0a34a")
+                    if "detenido:" in str(payload).lower():
+                        self.control_bot_button.configure(text="REINTENTAR CONTROL")
+                elif kind == "control_paired":
+                    if self.control_config:
+                        self.control_config["authorized_user_id"] = int(payload)
+                    self.control_status.configure(text="Control remoto vinculado y token cifrado en este PC.", fg="#57d99a")
+                elif kind == "control_request":
+                    future = payload["future"]
+                    if not future.done():
+                        try:
+                            result = self._handle_control_request(payload["action"], payload["data"])
+                        except Exception as exc:
+                            if not future.done():
+                                future.set_exception(exc)
+                        else:
+                            if not future.done():
+                                future.set_result(result)
+                elif kind == "error":
+                    self.auth_button.configure(state="normal", text="CONECTAR / REINTENTAR")
+                    self.qr_button.configure(state="normal", text="INICIAR CON QR")
+                    self.status.configure(text=payload, fg="#ff7777")
+                    self._set_detail(payload)
+        except queue.Empty:
+            pass
+        finally:
+            self.root.after(150, self._drain_events)
+
+    def _record_signal_history(
+        self, signal_at: datetime | None, group_name: str, side: str,
+        chat_id: int, message_id: int,
+    ) -> int | None:
+        timestamp = signal_at or datetime.now(timezone.utc)
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        try:
+            return self.trade_history.record_signal(
+                timestamp.astimezone(timezone.utc).isoformat(),
+                group_name, side, chat_id, message_id,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            self.events.put(("history_error", f"No pude guardar la señal en el historial: {exc}"))
+            return None
+
+    def _finalize_signal_history(
+        self, signal_id: int | None, result: str, chat_id: int, message_id: int,
+    ) -> None:
+        if signal_id is None:
+            return
+        text = str(result).strip()
+        lowered = text.casefold()
+        execution_status = "ignored"
+        trade_status = "not_applicable"
+        trade_id = None
+
+        v2_state = (
+            self.visionarios_manager.history_state_for_message(chat_id, message_id)
+            if self.visionarios_manager else None
+        )
+        if v2_state is not None:
+            if v2_state == "pending":
+                execution_status, trade_status = "pending", "pending"
+                trade_id = TradeHistory.trade_id(chat_id, message_id)
+            elif v2_state == "in_progress":
+                execution_status, trade_status = "executed", "in_progress"
+                trade_id = TradeHistory.trade_id(chat_id, message_id)
+            elif v2_state == "closed":
+                execution_status, trade_status = "executed", "closed"
+                trade_id = TradeHistory.trade_id(chat_id, message_id)
+            text = "Estrategia Visionarios V2 · " + (text or v2_state)
+            try:
+                self.trade_history.update_signal(
+                    signal_id,
+                    execution_status=execution_status,
+                    execution_reason=text[:500],
+                    trade_id=trade_id,
+                    trade_status=trade_status,
+                )
+            except (OSError, sqlite3.Error) as exc:
+                self.events.put(("history_error", f"No pude actualizar el historial de señales: {exc}"))
+            return
+
+        pending_entry = (
+            text.startswith("ENTRADA PROGRAMADA ·")
+            and "ya hay una entrada" not in lowered
+        )
+        executed = text.startswith(("DEMO ·", "NIVELES CONFIGURADOS"))
+        applied_levels = re.match(r"NIVELES APLICADOS (\d+)/(\d+)", text)
+        if applied_levels:
+            executed = int(applied_levels.group(1)) > 0
+        if text.startswith("APERTURA INCOMPLETA") and self.trade_executor:
+            with self.trade_executor.lock:
+                state = self.trade_executor.state_for_group(chat_id)
+                state_chat_id = state.get("chat_id")
+                state_message_id = state.get("message_id")
+                executed = (
+                    bool(state.get("active") and state.get("tickets"))
+                    and state_chat_id is not None
+                    and state_message_id is not None
+                    and int(state_chat_id) == int(chat_id)
+                    and int(state_message_id) == int(message_id)
+                )
+
+        if pending_entry or executed:
+            execution_status = "pending" if pending_entry else "executed"
+            trade_status = "pending" if pending_entry else "in_progress"
+            executor = self.trade_executor
+            if executor:
+                with executor.lock:
+                    state = executor.state_for_group(chat_id)
+                    if state.get("active") or state.get("pending"):
+                        root_chat_id = state.get("chat_id")
+                        root_message_id = state.get("message_id")
+                        if root_chat_id is not None and root_message_id is not None:
+                            trade_id = TradeHistory.trade_id(root_chat_id, root_message_id)
+
+        reason = text[:500] if execution_status != "ignored" else (text or "Señal ignorada.")
+        try:
+            self.trade_history.update_signal(
+                signal_id,
+                execution_status=execution_status,
+                execution_reason=reason,
+                trade_id=trade_id,
+                trade_status=trade_status,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            self.events.put(("history_error", f"No pude actualizar el historial de señales: {exc}"))
+
+    def show_history(self) -> None:
+        if self.history_window and self.history_window.winfo_exists():
+            self.history_window.lift()
+            self._refresh_history_window()
+            return
+
+        window = tk.Toplevel(self.root)
+        window.title("Historial de señales")
+        window.geometry("1060x440")
+        window.minsize(800, 320)
+        self.history_window = window
+
+        columns = ("timestamp", "group", "side", "decision", "reason", "trade", "outcome")
+        tree = ttk.Treeview(window, columns=columns, show="headings", height=14)
+        self.history_tree = tree
+        headings = {
+            "timestamp": ("Fecha y hora", 155),
+            "group": ("Grupo", 155),
+            "side": ("Señal", 70),
+            "decision": ("Ejecución", 95),
+            "reason": ("Motivo", 280),
+            "trade": ("Estado", 135),
+            "outcome": ("Resultado", 145),
+        }
+        for column, (title, width) in headings.items():
+            tree.heading(column, text=title)
+            tree.column(column, width=width, minwidth=70, anchor="w")
+        tree.tag_configure("ignored", foreground="#b4232f")
+        tree.tag_configure("executed", foreground="#16784d")
+        vertical = ttk.Scrollbar(window, orient="vertical", command=tree.yview)
+        horizontal = ttk.Scrollbar(window, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        tree.pack(fill="both", expand=True, padx=10, pady=(10, 0), side="top")
+        vertical.pack(side="right", fill="y")
+        horizontal.pack(fill="x", padx=10)
+
+        actions = tk.Frame(window)
+        actions.pack(fill="x", padx=10, pady=10)
+        self.history_previous_button = ttk.Button(
+            actions, text="Más recientes", command=self._history_previous,
+        )
+        self.history_previous_button.pack(side="left")
+        self.history_next_button = ttk.Button(
+            actions, text="Más antiguos", command=self._history_next,
+        )
+        self.history_next_button.pack(side="left", padx=(6, 0))
+        ttk.Button(actions, text="Actualizar", command=self._refresh_history_window).pack(side="left")
+        ttk.Button(actions, text="Cerrar", command=self._close_history_window).pack(side="right")
+        window.protocol("WM_DELETE_WINDOW", self._close_history_window)
+        self.history_page = 0
+        self._refresh_history_window()
+
+    def _refresh_history_window(self) -> None:
+        if not self.history_tree or not self.history_tree.winfo_exists():
+            return
+        try:
+            page_size = 100
+            entries, total = self.trade_history.list_recent(
+                limit=page_size, offset=self.history_page * page_size,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            messagebox.showerror("Historial no disponible", f"No pude leer el historial: {exc}")
+            return
+        if self.history_page > 0 and not entries:
+            self.history_page -= 1
+            self._refresh_history_window()
+            return
+        self.history_previous_button.configure(
+            state="normal" if self.history_page > 0 else "disabled",
+        )
+        self.history_next_button.configure(
+            state="normal" if (self.history_page + 1) * page_size < total else "disabled",
+        )
+        for item in self.history_tree.get_children():
+            self.history_tree.delete(item)
+
+        execution_labels = {
+            "pending": "Pendiente",
+            "executed": "Ejecutada",
+            "ignored": "Ignorada",
+        }
+        for entry in entries:
+            trade_status = entry["trade_status"]
+            if trade_status == "in_progress":
+                status = "En proceso"
+                if entry["progress"]:
+                    status += f" · {entry['progress']}"
+            elif trade_status == "closed":
+                status = "Cerrada"
+            elif trade_status == "pending":
+                status = "Entrada pendiente"
+            else:
+                status = "—"
+            outcome = entry["close_reason"] or (
+                entry["progress"] if trade_status == "in_progress" else ""
+            )
+            reason = entry["execution_reason"] if entry["execution_status"] != "executed" else ""
+            self.history_tree.insert(
+                "",
+                "end",
+                values=(
+                    format_history_timestamp(entry["signal_at"]),
+                    entry["group_name"],
+                    entry["side"],
+                    execution_labels[entry["execution_status"]],
+                    reason or "",
+                    status,
+                    outcome or "",
+                ),
+                tags=(entry["execution_status"],),
+            )
+
+    def _history_previous(self) -> None:
+        self.history_page = max(0, self.history_page - 1)
+        self._refresh_history_window()
+
+    def _history_next(self) -> None:
+        self.history_page += 1
+        self._refresh_history_window()
+
+    def _close_history_window(self) -> None:
+        if self.history_window and self.history_window.winfo_exists():
+            self.history_window.destroy()
+        self.history_window = None
+        self.history_tree = None
+        self.history_previous_button = None
+        self.history_next_button = None
+
+    def show_selected(self, _event=None) -> None:
+        selection = self.log.selection()
+        if not selection:
+            return
+        msg = self._activity_messages.get(selection[0])
+        if msg is None:
+            return
+        signal = msg["signal"]
+        status_label, _tag = CONFIGURATION_STATUS.get(
+            msg.get("configuration_status", "unconfigured"),
+            CONFIGURATION_STATUS["unconfigured"],
+        )
+        lines = [
+            f"Grupo: {msg['chat_name']}",
+            f"Modo: {'Solo lectura' if msg.get('operation_mode') == 'read_only' else 'Operable'}",
+            f"Mensaje Telegram #{msg['id']}",
+            f"Configuración: {status_label}",
+            msg["text"] or "(sin texto)",
+        ]
+        if msg.get("configuration_status") == "profile_disabled":
+            lines.append("El lector actual sigue activo para este grupo.")
+        elif (msg.get("configuration_active")
+              and msg.get("configuration_status") == "unconfigured"):
+            lines.append("Perfil personalizado activo: este mensaje no tiene regla y no se operará.")
+        if signal:
+            targets = _format_signal_targets(signal) or str(signal["tp"])
+            if msg.get("visionarios_signal"):
+                lines += [
+                    "", "SEÑAL V2 DETECTADA:",
+                    f"Dirección: {signal['direction']}",
+                    f"Entrada: {signal.get('entry', '—')}",
+                    f"Stop Loss: {signal.get('entry_sl', '—')}",
+                    f"Reentrada: {signal.get('reentry', '—')} · SL: {signal.get('reentry_sl', '—')}",
+                    f"TP: {targets or 'Pendiente'}",
+                ]
+            else:
+                lines += ["", "SEÑAL DETECTADA (solo vista previa):", f"Dirección: {signal['direction']}", f"Entrada: {signal['entry_low']} – {signal['entry_high']}", f"Stop Loss: {signal['sl']}", f"TP1 / TP2 / TP3: {targets}"]
+        if msg.get("configuration_action"):
+            lines += [
+                "",
+                f"Acción configurada: {RULE_ACTION_LABELS.get(msg['configuration_action'], msg['configuration_action'])}",
+            ]
+            if msg.get("configuration_source"):
+                source_name = "texto" if msg["configuration_source"] == "text" else "sticker"
+                lines.append(f"Fuente de la regla: {source_name}")
+            if msg["configuration_action"].endswith("_PROGRAMMED"):
+                missing = _missing_programmed_fields(signal)
+                if missing:
+                    lines.append("Vista previa: faltan " + ", ".join(missing) + "; no se operará.")
+        if msg.get("configuration_conflict"):
+            lines += ["", "Hay reglas coincidentes con acciones distintas; este mensaje no se ejecutó."]
+        if msg["media"]:
+            lines += ["", f"Medio: {msg['media']}", f"Acción del sticker: {msg['sticker_action'] or 'no identificada'}", f"TP reconocido: {msg['tp_hit'] or 'no identificado'}", f"Guardado en: {msg['path']}"]
+        elif msg["tp_hit"]:
+            lines += ["", f"Aviso TP reconocido: TP{msg['tp_hit']} HIT"]
+        self._set_detail("\n".join(lines))
+        v2_group = uses_visionarios_strategy(msg.get("chat_name"))
+        can_classify = bool(
+            not v2_group and msg["is_sticker"] and msg["path"]
+            and Path(msg["path"]).is_file()
+        )
+        self.classify_selected_sticker_button.configure(state="normal" if can_classify else "disabled")
+        can_configure = bool(
+            not v2_group and ((msg.get("text") or "").strip() or can_classify)
+        )
+        self.configure_message_button.configure(
+            state="normal" if can_configure else "disabled",
+        )
+        self.group_rules_button.configure(state="disabled" if v2_group else "normal")
+
+    def _selected_activity_message(self):
+        selection = self.log.selection()
+        return self._activity_messages.get(selection[0]) if selection else None
+
+    def _group_operation_mode(self, chat_id: int) -> str:
+        dialog = next((item for item in self.dialogs if int(item.id) == int(chat_id)), None)
+        if dialog is None or not uses_visionarios_strategy(dialog.name):
+            return "read_only"
+        profile = self.group_rules.get("groups", {}).get(str(int(chat_id)), {})
+        return "read_only" if profile.get("operation_mode") == "read_only" else "operable"
+
+    def configure_group_modes(self) -> None:
+        if not self.dialogs:
+            messagebox.showinfo(
+                "Grupos no disponibles", "Conecta Telegram para cargar y configurar tus grupos.",
+                parent=self.root,
+            )
+            return
+        selected_indices = self.group_listbox.curselection()
+        if not selected_indices:
+            messagebox.showinfo(
+                "Selecciona los grupos",
+                "Selecciona primero uno o varios grupos en la lista principal; aquí solo aparecerán esos grupos.",
+                parent=self.root,
+            )
+            return
+        selected_dialogs = [
+            self.dialogs[index] for index in selected_indices
+            if uses_visionarios_strategy(self.dialogs[index].name)
+        ]
+        if not selected_dialogs:
+            messagebox.showinfo(
+                "Sin grupos operables",
+                "OroTelegramV2 solo permite configurar Visionarios VIP y Prueba Alertas. Los demás grupos siempre quedan en solo lectura.",
+                parent=self.root,
+            )
+            return
+        if self.group_rules_error:
+            messagebox.showerror(
+                "No se puede guardar la configuración",
+                "Corrige primero el archivo de reglas por grupo:\n" + self.group_rules_error,
+                parent=self.root,
+            )
+            return
+
+        window = tk.Toplevel(self.root)
+        window.title("Modo de grupos · OroTelegram")
+        window.configure(bg="#10151b")
+        window.transient(self.root)
+        window.geometry("620x500")
+        window.minsize(520, 380)
+        window.grid_columnconfigure(0, weight=1)
+        window.grid_rowconfigure(2, weight=1)
+        tk.Label(
+            window, text="MODO DE CADA GRUPO",
+            bg="#10151b", fg="#e8edf2", font=("Segoe UI", 11, "bold"),
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(14, 3))
+        tk.Label(
+            window,
+            text="Operable: puede abrir y gestionar operaciones. Solo lectura: registra mensajes y stickers sin enviar órdenes ni cerrar posiciones.",
+            bg="#10151b", fg="#9aa6b2", wraplength=575, justify="left",
+            font=("Segoe UI", 8),
+        ).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 10))
+
+        table_frame = tk.Frame(window, bg="#10151b")
+        table_frame.grid(row=2, column=0, sticky="nsew", padx=14, pady=(0, 8))
+        table_frame.grid_columnconfigure(0, weight=1)
+        table_frame.grid_rowconfigure(0, weight=1)
+        table = ttk.Treeview(
+            table_frame, columns=("mode",), show="tree headings", selectmode="browse",
+        )
+        table.heading("#0", text="Grupo / canal")
+        table.heading("mode", text="Modo")
+        table.column("#0", width=390, stretch=True)
+        table.column("mode", width=130, stretch=False, anchor="center")
+        scrollbar = ttk.Scrollbar(table_frame, orient="vertical", command=table.yview)
+        table.configure(yscrollcommand=scrollbar.set)
+        table.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+
+        mode_labels = {"operable": "Operable", "read_only": "Solo lectura"}
+        pending_modes = {}
+        dialog_by_id = {str(int(dialog.id)): dialog for dialog in selected_dialogs}
+        for dialog in selected_dialogs:
+            chat_id = str(int(dialog.id))
+            mode = self._group_operation_mode(int(chat_id))
+            pending_modes[chat_id] = mode
+            table.insert("", "end", iid=chat_id, text=dialog.name,
+                         values=(mode_labels[mode],))
+
+        editor = tk.Frame(window, bg="#18212a", padx=10, pady=8)
+        editor.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 8))
+        editor.grid_columnconfigure(0, weight=1)
+        selected_group = tk.StringVar(value="Selecciona un grupo de la lista")
+        tk.Label(
+            editor, textvariable=selected_group, bg="#18212a", fg="#d1dbe5",
+            font=("Segoe UI", 8, "bold"), anchor="w",
+        ).grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        mode_var = tk.StringVar(value="Operable")
+        mode_picker = ttk.Combobox(
+            editor, textvariable=mode_var, values=("Operable", "Solo lectura"),
+            state="readonly", width=18,
+        )
+        mode_picker.grid(row=1, column=0, sticky="w")
+        current_id = {"value": None}
+
+        def commit_picker(_event=None):
+            chat_id = current_id["value"]
+            if chat_id is None:
+                return
+            mode = "read_only" if mode_var.get() == "Solo lectura" else "operable"
+            pending_modes[chat_id] = mode
+            table.set(chat_id, "mode", mode_labels[mode])
+
+        def select_group(_event=None):
+            selected = table.selection()
+            if not selected:
+                current_id["value"] = None
+                selected_group.set("Selecciona un grupo de la lista")
+                return
+            chat_id = selected[0]
+            current_id["value"] = chat_id
+            selected_group.set(dialog_by_id[chat_id].name)
+            mode_var.set(mode_labels[pending_modes[chat_id]])
+
+        mode_picker.bind("<<ComboboxSelected>>", commit_picker)
+        table.bind("<<TreeviewSelect>>", select_group)
+        button_row = tk.Frame(window, bg="#10151b")
+        button_row.grid(row=4, column=0, sticky="ew", padx=14, pady=(0, 12))
+        tk.Button(
+            button_row, text="GUARDAR MODOS",
+            command=lambda: save_modes(), bg="#197a55", activebackground="#238f65",
+            fg="white", activeforeground="white", relief="flat",
+            padx=12, pady=6, font=("Segoe UI", 8, "bold"), cursor="hand2",
+        ).pack(side="right")
+        tk.Button(
+            button_row, text="CERRAR", command=window.destroy,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=12, pady=6,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        ).pack(side="right", padx=(0, 8))
+
+        def save_modes():
+            commit_picker()
+            busy_chat_ids = (
+                self.visionarios_manager.active_chat_ids()
+                if self.visionarios_manager else set()
+            )
+            blocked = [
+                dialog_by_id[chat_id].name for chat_id, mode in pending_modes.items()
+                if mode == "read_only" and int(chat_id) in busy_chat_ids
+            ]
+            if blocked:
+                messagebox.showwarning(
+                    "Hay operaciones activas",
+                    "Termina las operaciones y pendientes de estos grupos antes de ponerlos en solo lectura:\n\n"
+                    + "\n".join(blocked),
+                    parent=window,
+                )
+                return
+            updated = copy.deepcopy(self.group_rules)
+            groups = updated.setdefault("groups", {})
+            try:
+                for chat_id, mode in pending_modes.items():
+                    profile = copy.deepcopy(groups.get(chat_id, {}))
+                    profile.setdefault("name", dialog_by_id[chat_id].name)
+                    profile.setdefault("active", False)
+                    profile.setdefault("rules", [])
+                    profile["operation_mode"] = mode
+                    groups[chat_id] = profile
+                save_group_rules(updated, GROUP_RULES_FILE)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("No se guardaron los modos", str(exc), parent=window)
+                return
+            self.group_rules = updated
+            self._refresh_activity_configuration_status()
+            operable = sum(mode == "operable" for mode in pending_modes.values())
+            read_only = len(pending_modes) - operable
+            self.status.configure(
+                text=f"Modos guardados · {operable} operables · {read_only} solo lectura",
+                fg="#57d99a",
+            )
+            window.destroy()
+
+        self._apply_theme_to(window, register=True)
+        first_id = str(int(selected_dialogs[0].id))
+        table.selection_set(first_id)
+        table.focus(first_id)
+        select_group()
+
+    def _profile_for_group(self, chat_id: int) -> dict:
+        return self.group_rules.get("groups", {}).get(str(int(chat_id)), {})
+
+    def _persist_group_profile(self, chat_id: int, profile: dict) -> None:
+        if self.group_rules_error:
+            raise RuntimeError(
+                "Corrige el archivo de reglas por grupo antes de guardar cambios: "
+                + self.group_rules_error
+            )
+        updated = copy.deepcopy(self.group_rules)
+        updated.setdefault("groups", {})[str(int(chat_id))] = profile
+        save_group_rules(updated, GROUP_RULES_FILE)
+        self.group_rules = updated
+        self._refresh_activity_configuration_status()
+
+    def _refresh_activity_configuration_status(self) -> None:
+        for item_id, msg in self._activity_messages.items():
+            profile = self._profile_for_group(msg["chat_id"])
+            result = resolve_rules(
+                profile,
+                msg.get("text", ""),
+                msg.get("path") if msg.get("is_sticker") else None,
+            )
+            msg["configuration_status"] = result["status"]
+            msg["configuration_action"] = result["action"]
+            msg["configuration_source"] = (result.get("rule") or {}).get("source")
+            msg["configuration_scope"] = (result.get("rule") or {}).get("scope")
+            msg["configuration_active"] = bool(profile.get("active"))
+            msg["configuration_conflict"] = result["status"] == "conflict"
+            _label, tag = CONFIGURATION_STATUS.get(
+                result["status"], CONFIGURATION_STATUS["unconfigured"],
+            )
+            msg["activity_entry"] = msg.get("activity_base_entry", "")
+            self.log.item(
+                item_id,
+                text=msg["activity_entry"],
+                tags=("error",) if msg.get("sticker_error") else (tag,),
+            )
+            icon = self._make_activity_image(msg)
+            self.log.item(item_id, image=icon)
+            if icon is not None:
+                self._activity_images[item_id] = icon
+        self._refresh_activity_filter()
+
+    def configure_selected_message(self, _event=None):
+        msg = self._selected_activity_message()
+        if msg is None:
+            return "break"
+        has_text = bool((msg.get("text") or "").strip())
+        has_sticker = bool(
+            msg.get("is_sticker") and msg.get("path")
+            and Path(msg["path"]).is_file()
+        )
+        if not has_text and not has_sticker:
+            messagebox.showinfo(
+                "Mensaje no configurable",
+                "Este mensaje no contiene texto ni un sticker guardado.",
+                parent=self.root,
+            )
+            return "break"
+
+        window = tk.Toplevel(self.root)
+        window.title("Configurar mensaje del grupo")
+        window.configure(bg="#10151b")
+        window.transient(self.root)
+        window.geometry("700x720")
+        window.minsize(600, 620)
+        profile = self._profile_for_group(msg["chat_id"])
+
+        tk.Label(
+            window,
+            text=f"Configurar mensaje de {msg['chat_name']}",
+            bg="#10151b", fg="#e8edf2", font=("Segoe UI", 12, "bold"),
+        ).pack(anchor="w", padx=16, pady=(14, 4))
+        tk.Label(
+            window,
+            text="El mensaje histórico solo se analiza; guardar la regla no ejecuta operaciones.",
+            bg="#10151b", fg="#e0a34a", wraplength=600, justify="left",
+        ).pack(anchor="w", padx=16, pady=(0, 9))
+
+        message_frame = tk.Frame(window, bg="#111820")
+        message_frame.pack(fill="x", padx=16, pady=(0, 10))
+        message_box = tk.Text(
+            message_frame, height=4, bg="#111820", fg="#d1dbe5",
+            font=("Segoe UI", 9), relief="flat", wrap="word",
+        )
+        message_scroll = ttk.Scrollbar(
+            message_frame, orient="vertical", command=message_box.yview,
+        )
+        message_box.configure(yscrollcommand=message_scroll.set)
+        message_box.pack(side="left", fill="x", expand=True)
+        message_scroll.pack(side="right", fill="y")
+        message_box.insert("1.0", msg.get("text") or "(sin texto)")
+        message_box.configure(state="disabled")
+        if has_sticker:
+            if Image is None or ImageTk is None:
+                tk.Label(
+                    window, text="Vista del sticker no disponible (falta Pillow).",
+                    bg="#10151b", fg="#e0a34a",
+                ).pack(anchor="w", padx=16, pady=(0, 8))
+            else:
+                try:
+                    with Image.open(msg["path"]) as source_image:
+                        sticker_preview = source_image.copy()
+                    sticker_preview.thumbnail((120, 120))
+                    window.sticker_image_ref = ImageTk.PhotoImage(sticker_preview)
+                    tk.Label(
+                        window, image=window.sticker_image_ref, bg="#10151b",
+                    ).pack(anchor="w", padx=16, pady=(0, 8))
+                except (OSError, ValueError) as exc:
+                    tk.Label(
+                        window, text=f"No se pudo mostrar el sticker: {exc}",
+                        bg="#10151b", fg="#ff7777", wraplength=600,
+                    ).pack(anchor="w", padx=16, pady=(0, 8))
+
+        form = tk.Frame(window, bg="#10151b")
+        form.pack(fill="x", padx=16)
+        tk.Label(
+            form, text="Fuente de la regla", bg="#10151b", fg="#9aa6b2",
+        ).grid(row=0, column=0, sticky="w", pady=4)
+        source_values = []
+        if has_text:
+            source_values.append("Texto")
+        if has_sticker:
+            source_values.append("Sticker")
+        source_var = tk.StringVar(
+            value=(
+                "Sticker"
+                if msg.get("configuration_source") == "sticker" and has_sticker
+                else "Texto" if has_text else "Sticker"
+            ),
+        )
+        source_picker = ttk.Combobox(
+            form, textvariable=source_var, values=source_values,
+            state="readonly", width=25,
+        )
+        source_picker.grid(row=0, column=1, sticky="w", padx=8, pady=4)
+
+        tk.Label(
+            form, text="Interpretación", bg="#10151b", fg="#9aa6b2",
+        ).grid(row=1, column=0, sticky="w", pady=4)
+        parsed_signal = extract_signal(msg.get("text", ""))
+        parsed_direction = (
+            (parsed_signal or {}).get("direction")
+            or extract_alert_direction(msg.get("text", ""))
+        )
+        if parsed_signal and not _missing_programmed_fields(parsed_signal):
+            default_action = f"{parsed_direction}_PROGRAMMED"
+        elif parsed_direction:
+            default_action = f"{parsed_direction}_IMMEDIATE"
+        elif msg.get("tp_hit") in {1, 2, 3}:
+            default_action = f"TP{msg['tp_hit']}"
+        elif msg.get("sticker_action") in {"BUY", "SELL"}:
+            default_action = f"{msg['sticker_action']}_IMMEDIATE"
+        elif msg.get("sticker_action") in {"TP1", "TP2", "TP3"}:
+            default_action = msg["sticker_action"]
+        else:
+            default_action = "BUY_IMMEDIATE"
+        if msg.get("configuration_action") in RULE_ACTIONS_BY_LABEL.values():
+            default_action = msg["configuration_action"]
+        action_var = tk.StringVar(value=RULE_ACTION_LABELS[default_action])
+        action_picker = ttk.Combobox(
+            form, textvariable=action_var,
+            values=list(RULE_ACTIONS_BY_LABEL), state="readonly", width=25,
+        )
+        action_picker.grid(row=1, column=1, sticky="w", padx=8, pady=4)
+
+        scope_var = tk.StringVar(value="message")
+        tk.Label(
+            form, text="Aplicar a", bg="#10151b", fg="#9aa6b2",
+        ).grid(row=2, column=0, sticky="w", pady=4)
+        scope_controls = tk.Frame(form, bg="#10151b")
+        scope_controls.grid(row=2, column=1, sticky="w", padx=8, pady=4)
+        tk.Radiobutton(
+            scope_controls, text="Solo este mensaje",
+            variable=scope_var, value="message",
+            bg="#10151b", fg="#e8edf2", selectcolor="#202a34",
+            activebackground="#10151b", activeforeground="#e8edf2",
+        ).pack(anchor="w")
+        tk.Radiobutton(
+            scope_controls, text="Mensajes similares de este grupo",
+            variable=scope_var, value="group",
+            bg="#10151b", fg="#e8edf2", selectcolor="#202a34",
+            activebackground="#10151b", activeforeground="#e8edf2",
+        ).pack(anchor="w")
+        if not has_text:
+            scope_var.set("group")
+            for child in scope_controls.winfo_children():
+                child.configure(state="disabled")
+
+        def display_value(value):
+            return "" if value is None else str(value)
+
+        parsed_targets = (parsed_signal or {}).get("tp") or []
+        initial_fields = {
+            "entry_low": display_value((parsed_signal or {}).get("entry_low")),
+            "entry_high": display_value((parsed_signal or {}).get("entry_high")),
+            "sl": display_value((parsed_signal or {}).get("sl")),
+            "tp1": display_value(parsed_targets[0] if parsed_targets else None),
+            "tp2": display_value(parsed_targets[1] if len(parsed_targets) > 1 else None),
+            "tp3": (
+                "Open" if (parsed_signal or {}).get("tp3_open")
+                else display_value(parsed_targets[2] if len(parsed_targets) > 2 else None)
+            ),
+        }
+        field_vars = {
+            field: tk.StringVar(value=value)
+            for field, value in initial_fields.items()
+        }
+        levels = tk.LabelFrame(
+            window, text="Niveles detectados / corregibles (solo texto)",
+            bg="#10151b", fg="#9aa6b2", labelanchor="nw",
+        )
+        levels.pack(fill="x", padx=16, pady=(8, 2))
+        field_entries = {}
+        level_labels = (
+            ("entry_low", "Entrada desde"),
+            ("entry_high", "Entrada hasta"),
+            ("sl", "SL"),
+            ("tp1", "TP1"),
+            ("tp2", "TP2"),
+            ("tp3", "TP3 (número u Open)"),
+        )
+        for index, (field, label) in enumerate(level_labels):
+            row, column = divmod(index, 3)
+            cell = tk.Frame(levels, bg="#10151b")
+            cell.grid(row=row, column=column, sticky="ew", padx=6, pady=4)
+            tk.Label(
+                cell, text=label, bg="#10151b", fg="#9aa6b2",
+                font=("Segoe UI", 8),
+            ).pack(anchor="w")
+            entry = tk.Entry(
+                cell, textvariable=field_vars[field], width=17,
+                bg="#111820", fg="#e8edf2", insertbackground="white",
+                relief="flat", font=("Segoe UI", 9),
+            )
+            entry.pack(fill="x", ipady=3)
+            field_entries[field] = entry
+            levels.grid_columnconfigure(column, weight=1)
+
+        active_var = tk.BooleanVar(value=bool(profile.get("active")))
+        tk.Checkbutton(
+            window, text="Activar el perfil personalizado de este grupo",
+            variable=active_var, bg="#10151b", fg="#e8edf2",
+            selectcolor="#202a34", activebackground="#10151b",
+            activeforeground="#e8edf2",
+        ).pack(anchor="w", padx=16, pady=(8, 4))
+        preview = tk.Text(
+            window, height=6, bg="#111820", fg="#d1dbe5",
+            font=("Segoe UI", 9), relief="flat", wrap="word",
+        )
+        preview.pack(fill="both", expand=True, padx=16, pady=(5, 10))
+
+        def update_preview(*_args):
+            source = "text" if source_var.get() == "Texto" else "sticker"
+            action = RULE_ACTIONS_BY_LABEL.get(action_var.get(), default_action)
+            can_edit_fields = source == "text" and action.endswith("_PROGRAMMED")
+            for entry in field_entries.values():
+                entry.configure(state="normal" if can_edit_fields else "disabled")
+            preview_signal = None
+            field_error = None
+            if source == "text":
+                if can_edit_fields:
+                    try:
+                        preview_signal = _signal_values_from_fields(
+                            {field: var.get() for field, var in field_vars.items()},
+                            action.split("_", 1)[0],
+                        )
+                    except ValueError as exc:
+                        field_error = str(exc)
+                else:
+                    preview_signal = parsed_signal
+            lines = [
+                "VISTA PREVIA · no ejecuta operaciones",
+                f"Fuente seleccionada: {'texto' if source == 'text' else 'sticker asignado manualmente'}",
+                f"Acción: {RULE_ACTION_LABELS[action]}",
+            ]
+            if source == "text":
+                if preview_signal and any(
+                    value is not None
+                    for value in (
+                        preview_signal["entry_low"], preview_signal["sl"],
+                        *preview_signal["tp"],
+                    )
+                ):
+                    targets = " / ".join(
+                        "Open" if value is None and preview_signal["tp3_open"]
+                        else str(value)
+                        for value in preview_signal["tp"]
+                    )
+                    lines += [
+                        f"Dirección detectada: {parsed_direction or 'no identificada'}",
+                        f"Entrada: {preview_signal['entry_low']} – {preview_signal['entry_high']}",
+                        f"SL: {preview_signal['sl']}",
+                        f"TP1 / TP2 / TP3: {targets}",
+                    ]
+                elif action.endswith("_PROGRAMMED") and not field_error:
+                    lines.append("No se detectó una señal completa con el lector actual.")
+                else:
+                    detected_direction = extract_alert_direction(msg.get("text", ""))
+                    if detected_direction:
+                        lines.append(f"Dirección detectada: {detected_direction}")
+                    if (action.endswith("_IMMEDIATE") and detected_direction
+                            and detected_direction != action.split("_", 1)[0]):
+                        lines.append(
+                            f"La dirección elegida corregirá la detectada "
+                            f"({detected_direction} → {action.split('_', 1)[0]})."
+                        )
+                if field_error:
+                    lines.append("Error en los niveles: " + field_error)
+                if (action.endswith("_PROGRAMMED") and parsed_direction
+                        and parsed_direction != action.split("_", 1)[0]):
+                    lines.append(
+                        f"La dirección elegida corregirá la detectada "
+                        f"({parsed_direction} → {action.split('_', 1)[0]})."
+                    )
+            if action.endswith("_IMMEDIATE"):
+                lines.append(
+                    "Cuando llegue un mensaje coincidente y la copia DEMO esté armada, "
+                    "abrirá la entrada inmediata e ignorará sus niveles en esta entrada. "
+                    "Una señal completa posterior necesitará "
+                    "su propia regla para configurar niveles."
+                )
+            elif action.endswith("_PROGRAMMED"):
+                missing = (
+                    _missing_programmed_fields(preview_signal)
+                    if not field_error else ["valores numéricos válidos"]
+                )
+                if field_error:
+                    lines.append("Corrige los campos antes de guardar: " + field_error)
+                else:
+                    lines.append(
+                        "La señal programada no operará mientras falten: "
+                        + (", ".join(missing) if missing else "ningún campo requerido")
+                        + "."
+                    )
+                if not field_error and not missing:
+                    lines.append(
+                        "Cuando llegue un mensaje coincidente y la copia DEMO esté armada, "
+                        "usará la lógica actual de entrada programada."
+                    )
+            else:
+                lines.append(
+                    f"Aplicará TP{action[-1]} solo a la secuencia activa de este grupo; "
+                    "no abrirá una operación."
+                )
+            if source == "sticker":
+                lines.append("El sticker no se interpreta automáticamente; se asociará a la acción elegida.")
+            if scope_var.get() == "group" and source == "text":
+                lines.append("La regla similar conservará la estructura y permitirá variar precios de 3–5 dígitos.")
+                if action.endswith("_PROGRAMMED") and preview_signal and not field_error:
+                    try:
+                        _derive_signal_capture_indices(
+                            msg.get("text", ""), parsed_signal, preview_signal,
+                        )
+                    except ValueError as exc:
+                        lines.append("No se puede generalizar esta corrección: " + str(exc))
+            if active_var.get():
+                try:
+                    candidate = create_rule(
+                        source,
+                        scope_var.get(),
+                        action,
+                        text=msg.get("text", ""),
+                        sticker_path=msg.get("path") if source == "sticker" else None,
+                    )
+                    preview_profile = copy.deepcopy(profile)
+                    preview_profile["active"] = True
+                    preview_profile.setdefault("rules", []).append(candidate)
+                    if resolve_rules(
+                        preview_profile,
+                        msg.get("text", ""),
+                        msg.get("path") if msg.get("is_sticker") else None,
+                    )["status"] == "conflict":
+                        lines.append(
+                            "ADVERTENCIA: otra regla coincide con una acción distinta; "
+                            "este mensaje quedaría sin ejecutar hasta resolver el conflicto."
+                        )
+                except (OSError, ValueError) as exc:
+                    lines.append(f"No se puede guardar todavía: {exc}")
+            else:
+                lines.append(
+                    "El perfil quedará desactivado; seguirá funcionando el lector actual."
+                )
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            preview.insert("end", "\n".join(lines))
+            preview.configure(state="disabled")
+
+        source_var.trace_add("write", update_preview)
+        action_var.trace_add("write", update_preview)
+        scope_var.trace_add("write", update_preview)
+        active_var.trace_add("write", update_preview)
+        for variable in field_vars.values():
+            variable.trace_add("write", update_preview)
+        update_preview()
+
+        buttons = tk.Frame(window, bg="#10151b")
+        buttons.pack(fill="x", padx=16, pady=(0, 14))
+
+        def save_rule():
+            source = "text" if source_var.get() == "Texto" else "sticker"
+            action = RULE_ACTIONS_BY_LABEL.get(action_var.get())
+            try:
+                rule = create_rule(
+                    source,
+                    scope_var.get(),
+                    action,
+                    text=msg.get("text", ""),
+                    sticker_path=msg.get("path") if source == "sticker" else None,
+                )
+                if source == "text" and action.endswith("_PROGRAMMED"):
+                    configured_signal = _signal_values_from_fields(
+                        {field: var.get() for field, var in field_vars.items()},
+                        action.split("_", 1)[0],
+                    )
+                    if scope_var.get() == "message":
+                        rule["signal_override"] = configured_signal
+                    else:
+                        rule["signal_field_captures"] = _derive_signal_capture_indices(
+                            msg.get("text", ""),
+                            parsed_signal,
+                            configured_signal,
+                        )
+                updated_profile = copy.deepcopy(
+                    self._profile_for_group(msg["chat_id"])
+                )
+                updated_profile.setdefault("name", msg["chat_name"])
+                updated_profile.setdefault("active", False)
+                existing_profile = copy.deepcopy(
+                    self._profile_for_group(msg["chat_id"])
+                )
+                matching_indices = [
+                    index for index, existing in enumerate(existing_profile.get("rules", []))
+                    if existing.get("source") == source
+                    and rule_matches(
+                        existing,
+                        msg.get("text", ""),
+                        msg.get("path") if source == "sticker" else None,
+                    )
+                ]
+                if len(matching_indices) == 1:
+                    old_index = matching_indices[0]
+                    rule["id"] = existing_profile["rules"][old_index].get(
+                        "id", rule["id"],
+                    )
+                    updated_profile["rules"] = list(
+                        existing_profile.get("rules", [])
+                    )
+                    updated_profile["rules"][old_index] = rule
+                else:
+                    updated_profile.setdefault("rules", []).append(rule)
+                updated_profile["active"] = bool(active_var.get())
+                self._persist_group_profile(msg["chat_id"], updated_profile)
+            except (OSError, RuntimeError, ValueError) as exc:
+                messagebox.showerror(
+                    "No se pudo guardar la regla", str(exc), parent=window,
+                )
+                return
+            self._set_detail(
+                f"Regla guardada para {msg['chat_name']}.\n"
+                "El mensaje histórico no se ejecutó."
+            )
+            window.destroy()
+
+        tk.Button(
+            buttons, text="GUARDAR REGLA", command=save_rule,
+            bg="#197a55", activebackground="#238f65", fg="white",
+            relief="flat", padx=12, pady=6,
+        ).pack(side="right")
+        tk.Button(
+            buttons, text="CANCELAR", command=window.destroy,
+            bg="#344454", activebackground="#405363", fg="white",
+            relief="flat", padx=12, pady=6,
+        ).pack(side="right", padx=(0, 8))
+        return "break"
+
+    def manage_selected_group_rules(self):
+        msg = self._selected_activity_message()
+        if msg is None:
+            return
+        chat_id = int(msg["chat_id"])
+        profile = copy.deepcopy(self._profile_for_group(chat_id))
+        profile.setdefault("name", msg["chat_name"])
+        profile.setdefault("active", False)
+        profile.setdefault("rules", [])
+        window = tk.Toplevel(self.root)
+        window.title(f"Reglas · {msg['chat_name']}")
+        window.configure(bg="#10151b")
+        window.transient(self.root)
+        window.resizable(False, False)
+        tk.Label(
+            window, text=f"Perfil del grupo: {msg['chat_name']}",
+            bg="#10151b", fg="#e8edf2", font=("Segoe UI", 11, "bold"),
+        ).pack(anchor="w", padx=14, pady=(12, 4))
+        tk.Label(
+            window,
+            text="Desactivado: se conserva el lector actual. Activado: solo actúan las reglas de este grupo.",
+            bg="#10151b", fg="#9aa6b2", wraplength=510, justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 8))
+        rules_list = tk.Listbox(
+            window, width=72, height=12, bg="#111820", fg="#e8edf2",
+            selectbackground="#197a55", relief="flat",
+        )
+        rules_list.pack(fill="both", expand=True, padx=14, pady=4)
+
+        def refresh_rules():
+            rules_list.delete(0, "end")
+            for rule in profile["rules"]:
+                source = "texto" if rule["source"] == "text" else "sticker"
+                scope = (
+                    "solo mensaje" if rule["scope"] == "message"
+                    else "reutilizable"
+                )
+                sample = (
+                    " ".join(rule.get("sample_text", "").split())[:42]
+                    if rule["source"] == "text"
+                    else rule.get("sticker_sha256", "")[:12]
+                )
+                rules_list.insert(
+                    "end",
+                    f"{source} · {scope} · "
+                    f"{RULE_ACTION_LABELS.get(rule['action'], rule['action'])} · {sample}",
+                )
+            active_button.configure(
+                text=("DESACTIVAR PERFIL" if profile["active"] else "ACTIVAR PERFIL"),
+                state="normal" if profile["rules"] else "disabled",
+            )
+
+        def toggle_profile():
+            profile["active"] = not profile["active"]
+            try:
+                self._persist_group_profile(chat_id, profile)
+            except (OSError, RuntimeError, ValueError) as exc:
+                profile["active"] = not profile["active"]
+                messagebox.showerror(
+                    "No se pudo actualizar el perfil", str(exc), parent=window,
+                )
+                return
+            refresh_rules()
+
+        def remove_rule():
+            selection = rules_list.curselection()
+            if not selection:
+                return
+            was_active = profile["active"]
+            removed = profile["rules"].pop(selection[0])
+            if not profile["rules"]:
+                profile["active"] = False
+            try:
+                self._persist_group_profile(chat_id, profile)
+            except (OSError, RuntimeError, ValueError) as exc:
+                profile["rules"].insert(selection[0], removed)
+                profile["active"] = was_active
+                messagebox.showerror(
+                    "No se pudo eliminar la regla", str(exc), parent=window,
+                )
+                return
+            refresh_rules()
+
+        actions = tk.Frame(window, bg="#10151b")
+        actions.pack(fill="x", padx=14, pady=(6, 12))
+        active_button = tk.Button(
+            actions, command=toggle_profile,
+            bg="#197a55", activebackground="#238f65", fg="white",
+            relief="flat", padx=9, pady=5,
+        )
+        active_button.pack(side="left")
+        tk.Button(
+            actions, text="ELIMINAR REGLA", command=remove_rule,
+            bg="#8d3540", activebackground="#a3424e", fg="white",
+            relief="flat", padx=9, pady=5,
+        ).pack(side="left", padx=(8, 0))
+        tk.Button(
+            actions, text="CERRAR", command=window.destroy,
+            bg="#344454", activebackground="#405363", fg="white",
+            relief="flat", padx=9, pady=5,
+        ).pack(side="right")
+        refresh_rules()
+
+    def _show_activity_context_menu(self, event):
+        item_id = self.log.identify_row(event.y)
+        if not item_id:
+            return
+        self.log.selection_set(item_id)
+        self.log.focus(item_id)
+        self.show_selected()
+        menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(
+            label="Configurar este mensaje",
+            command=self.configure_selected_message,
+        )
+        menu.add_command(
+            label="Reglas y perfil del grupo",
+            command=self.manage_selected_group_rules,
+        )
+        if self.classify_selected_sticker_button["state"] == "normal":
+            menu.add_command(
+                label="Clasificar sticker (lector actual)",
+                command=self.classify_selected_sticker,
+            )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def classify_selected_sticker(self) -> None:
+        selected_items = self.log.selection()
+        if not selected_items:
+            messagebox.showinfo("Selecciona un sticker", "Selecciona primero un sticker recibido en el registro.")
+            return
+        message = self._activity_messages.get(selected_items[0])
+        if message is None:
+            messagebox.showinfo("Selecciona un sticker", "Selecciona primero un sticker recibido en el registro.")
+            return
+        if not message["is_sticker"] or not message["path"] or not Path(message["path"]).is_file():
+            messagebox.showinfo("Sticker no disponible", "El mensaje seleccionado no contiene un sticker guardado.")
+            return
+        self._open_sticker_classifier(message["path"], message.get("document_id"), message.get("chat_name", ""))
+
+    def choose_saved_sticker(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Seleccionar sticker guardado",
+            initialdir=str(MEDIA_DIR),
+            filetypes=(("Imágenes", "*.webp *.png *.jpg *.jpeg *.gif"), ("Todos los archivos", "*.*")),
+        )
+        if path:
+            self._open_sticker_classifier(path, None, "archivo local")
+
+    def _open_sticker_classifier(self, path: str, document_id=None, source: str = "") -> None:
+        window = tk.Toplevel(self.root)
+        window.title("Clasificar sticker")
+        window.configure(bg="#10151b")
+        window.transient(self.root)
+        window.resizable(False, False)
+        if Image is None or ImageTk is None:
+            window.destroy()
+            messagebox.showerror(
+                "Vista previa no disponible",
+                "Falta Pillow. Ejecuta setup.ps1 para instalar los requisitos.",
+            )
+            return
+        tk.Label(
+            window, text=f"Sticker de {source}" if source else "Sticker",
+            bg="#10151b", fg="#e8edf2", font=("Segoe UI", 11, "bold"),
+        ).pack(padx=16, pady=(14, 8))
+        try:
+            with Image.open(path) as source_image:
+                preview = source_image.copy()
+            preview.thumbnail((320, 320))
+            image_ref = ImageTk.PhotoImage(preview)
+            image_label = tk.Label(window, image=image_ref, bg="#10151b")
+            image_label.image = image_ref
+            image_label.pack(padx=16, pady=(0, 10))
+        except (OSError, ValueError) as exc:
+            window.destroy()
+            messagebox.showerror("No se pudo mostrar el sticker", str(exc))
+            return
+
+        tk.Label(
+            window, text="¿Qué significa este sticker?",
+            bg="#10151b", fg="#9aa6b2",
+        ).pack(padx=12, pady=(0, 8))
+        actions = tk.Frame(window, bg="#10151b")
+        actions.pack(padx=12, pady=(0, 14))
+        for action in ("BUY", "SELL", "TP1", "TP2", "TP3"):
+            tk.Button(
+                actions, text=action,
+                command=lambda selected=action: self._save_sticker_classification(
+                    window, path, document_id, selected,
+                ),
+                bg="#197a55" if action in {"BUY", "SELL"} else "#344454",
+                fg="white", relief="flat", padx=10, pady=6,
+            ).pack(side="left", padx=3)
+
+    def _save_sticker_classification(self, window, path: str, document_id, action: str) -> None:
+        try:
+            persist_sticker_action(path, document_id, action, STICKER_ACTIONS_FILE)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("No se pudo guardar la clasificación", str(exc), parent=window)
+            return
+        self._set_detail(f"Sticker clasificado como {action}.\nSe reconocerá en los próximos mensajes de Telegram.")
+        window.destroy()
+
+    def _set_detail(self, text: str) -> None:
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(("Grupo:", "Mensaje Telegram #", "Configuración:")):
+                tag = "meta"
+            elif stripped.startswith(("SEÑAL DETECTADA", "Acción configurada:", "Medio:")):
+                tag = "section"
+            elif stripped.startswith(("Dirección:", "Entrada:", "Stop Loss:", "TP1 / TP2 / TP3:")):
+                tag = "accent"
+            else:
+                tag = None
+            self.detail.insert("end", line + "\n", tag or ())
+        self.detail.configure(state="disabled")
+
+    def close(self) -> None:
+        if self.visionarios_manager and self.visionarios_manager.is_busy:
+            if not messagebox.askyesno(
+                "Secuencia de MT5 abierta",
+                "Hay operaciones u órdenes pendientes de Visionarios. MT5 conservará los SL/TP actuales, pero al cerrar OroTelegramV2 dejará de vigilar pendientes, activar BE +3 y gestionar el Crucero. ¿Cerrar de todas formas?",
+            ):
+                return
+        if self.client and self.loop:
+            if self.listener_active:
+                asyncio.run_coroutine_threadsafe(self._stop_listener(), self.loop)
+            asyncio.run_coroutine_threadsafe(self.client.disconnect(), self.loop)
+        if self.control_task and not self.control_task.done():
+            self.control_task.cancel()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    TelegramMonitor().root.mainloop()
+
