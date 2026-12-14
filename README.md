@@ -1,0 +1,44 @@
+# OroTelegramV2
+
+**Versión 1.35.** Copiador DEMO especializado en las señales de **VISIONARIOS VIP** y **Prueba Alertas**. Otros grupos se muestran en el lector, pero quedan en solo lectura y no usan la operativa heredada.
+
+## Reglas de operación
+
+- Ignora los avisos preliminares (por ejemplo, «Señal lista» o «Ronda»). Espera el mensaje operativo.
+- Si falta la entrada o el SL, no abre y espera una señal completa. Si hay entrada y SL pero faltan TP, abre sin TP y los configura cuando lleguen en un mensaje nuevo o editado.
+- Convención de Visionarios: **1 pip = 0,1** de precio; pips = diferencia de precio × 10.
+- Entrada inicial: BUY por debajo de la entrada señalada o SELL por encima se abre a mercado por ser mejor precio. Si el precio avanzó a favor hasta 9 pips, abre a mercado. Entre más de 9 y 15 pips, coloca una orden límite con 1 pip de mejora desde la cotización actual. Por encima de 15 pips, coloca una orden pendiente en el precio original. Las órdenes permanecen fijas; si el mercado se aleja 40 pips a favor sin llenarlas, se cancelan.
+- Antes de que se active una orden, la entrada inicial y la reentrada pueden competir usando las mismas reglas de entrada. Si la reentrada se activa primero, descarta la entrada inicial y, si luego alcanza su SL, la secuencia termina. Si la entrada inicial se activa primero, cancela cualquier pendiente de reentrada competidora, pero conserva la reentrada para el flujo normal después de que todas las órdenes iniciales cierren por SL. En ese momento vuelve a aplicar las reglas de entrada al precio de reentrada. Si ambas califican a mercado en el mismo instante, se prioriza la entrada inicial.
+- Si la entrada inicial llega a +45 pips, cancela la reentrada y mueve el SL de la entrada a BE +3 pips.
+- Cada operación ignora el BE publicado. Al alcanzar +45 pips, mueve su SL a +3 pips a favor de su propia entrada; si una entrada inicial llega a ese umbral, cancela las reentradas y protege todas las posiciones iniciales que sigan abiertas. Al llegar a +100 pips, activa el Crucero, mueve el SL a +45 pips y lo sigue a 1,5 × ATR(14) M5. El SL nunca retrocede del piso de +45 pips.
+- Cada orden usa el lote configurado (por defecto 0,01). Con dos TP, abre una orden por TP, con el mismo SL del tramo; la reentrada usa la misma distribución. Si la posición se abrió antes de recibir los TP, sigue siendo una sola orden y usa el TP más cercano.
+- Una nueva señal del mismo lado con precios distintos es independiente; si repite los mismos precios, se ignora como duplicada. Las actualizaciones asociadas por respuesta se aplican a la señal original; si no responden a ella, se busca la señal activa más reciente del mismo lado.
+- «cancelada» o «cancelen» retira órdenes pendientes sin ejecutar; no cierra posiciones abiertas. Las ediciones se procesan inmediatamente. Los borrados esperan 60 segundos por si hay una corrección del experto.
+- Las señales que alcancen su primer TP antes de llenar una orden pendiente cancelan esa pendiente. Todos los cierres y modificaciones se gestionan en MT5; OroTelegramV2 debe permanecer abierto para supervisar BE, Crucero y caducidad. Si se detiene solo la lectura de Telegram, la supervisión de operaciones existentes continúa.
+- Crucero V2 y cierres por precio son parte de la estrategia fija; los antiguos interruptores de Crucero heredado y cierres por stickers no intervienen en estas señales.
+- La secuencia queda vinculada al número de cuenta y servidor donde se abrió. Si OroTelegramV2 se reinicia, comprueba la conexión y continúa supervisando solo al encontrar esa misma cuenta DEMO Hedge.
+- Telegram muestra el dinero y los pips **por orden**: potenciales para pendientes, flotantes al abrir/actualizar y realizados al cerrar.
+
+## Preparación
+
+Requisitos: Windows 10/11, Python 3.12 de 64 bits, MetaTrader 5 conectado a una cuenta **DEMO Hedge**, y Tesseract OCR para stickers que el lector de otros grupos muestre. Desde PowerShell, en esta carpeta:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\setup.ps1
+powershell.exe -ExecutionPolicy Bypass -File .\start.ps1
+```
+
+Ingresa API ID y API HASH de [my.telegram.org](https://my.telegram.org), inicia sesión con QR o código, selecciona **VISIONARIOS VIP** y/o **Prueba Alertas**, y activa la copia DEMO. En el panel configura el símbolo de MT5 (por defecto **XAUUSD-VIP**) y el lote por orden (por defecto 0,01). Los secretos, sesión, reglas, estado e historial se guardan bajo `%APPDATA%\OroTelegramV2`, separados de OroTelegram.
+
+Las ediciones o mensajes con TP se vinculan por respuesta al mensaje original cuando exista. Si un TP nuevo no responde a una señal, OroTelegramV2 usa la señal activa más reciente del mismo sentido; si hay varias y el mensaje no permite distinguirlas, deja el cambio sin aplicar.
+
+## Seguridad
+
+El ejecutor Visionarios rechaza cuentas que no sean DEMO y requiere modo Hedge. Prueba primero con señales controladas en **Prueba Alertas** y revisa cada orden en MT5. MT5 puede rechazar una orden si el precio, el nivel de stops, el volumen o el mercado no cumplen las reglas del símbolo; revisa el estado del programa y el historial de MT5.
+
+OroTelegramV2 conserva una carpeta de datos local distinta para no mezclar operaciones, sesión ni configuración con OroTelegram. Al ser un área de datos nueva, la primera ejecución solicita iniciar sesión y elegir los grupos nuevamente.
+
+## Versiones
+
+Las versiones se describen en [CHANGELOG.md](CHANGELOG.md). El archivo `VERSION` contiene la versión activa. La configuración V2 usa su propio directorio `%APPDATA%\OroTelegramV2`.
+
