@@ -80,7 +80,25 @@ class TelegramTradeExecutor:
 
     def _notify(self, event: dict) -> None:
         if self.notification_callback:
-            self.notification_callback(dict(event))
+            payload = dict(event)
+            group_id = payload.get("chat_id")
+            state = self._states.get(str(group_id), {}) if group_id is not None else {}
+            symbol = payload.get("symbol") or state.get("symbol")
+            side = str(payload.get("side") or state.get("side") or "").upper()
+            if mt5 is not None and symbol:
+                try:
+                    tick = mt5.symbol_info_tick(str(symbol))
+                    if tick is not None:
+                        is_buy = side == "BUY"
+                        price = float(tick.bid if is_buy or side not in {"BUY", "SELL"} else tick.ask)
+                        info = mt5.symbol_info(str(symbol))
+                        payload["market_price"] = price
+                        payload["market_price_basis"] = "Bid" if is_buy or side not in {"BUY", "SELL"} else "Ask"
+                        if info is not None:
+                            payload["market_price_digits"] = int(info.digits)
+                except Exception:
+                    pass
+            self.notification_callback(payload)
 
     def _load_state(self) -> dict:
         try:
@@ -2168,4 +2186,3 @@ class TelegramTradeExecutor:
                 self._save()
                 sticker_result = f"TP{level} · ERROR MT5: {exc}"
             return f"{market_result} · {sticker_result}" if market_result else sticker_result
-

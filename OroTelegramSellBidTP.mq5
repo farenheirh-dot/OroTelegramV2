@@ -128,4 +128,3 @@ ENUM_ORDER_TYPE_FILLING GetFillingMode(const string symbol)
       return(ORDER_FILLING_FOK);
    return(ORDER_FILLING_RETURN);
   }
-

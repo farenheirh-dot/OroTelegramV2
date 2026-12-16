@@ -1,23 +1,25 @@
 # OroTelegramV2
 
-**Versión 1.35.** Copiador DEMO especializado en las señales de **VISIONARIOS VIP** y **Prueba Alertas**. Otros grupos se muestran en el lector, pero quedan en solo lectura y no usan la operativa heredada.
+**Versión 1.48.** Copiador DEMO especializado en las señales de **VISIONARIOS VIP** y **Prueba Alertas**. Otros grupos se muestran en el lector, pero quedan en solo lectura y no usan la operativa heredada. Las notificaciones muestran niveles con dinero y pips; Telegram ofrece una tarjeta de seguimiento por señal iniciada, actualizada cada 3 segundos por defecto.
 
 ## Reglas de operación
 
 - Ignora los avisos preliminares (por ejemplo, «Señal lista» o «Ronda»). Espera el mensaje operativo.
 - Si falta la entrada o el SL, no abre y espera una señal completa. Si hay entrada y SL pero faltan TP, abre sin TP y los configura cuando lleguen en un mensaje nuevo o editado.
 - Convención de Visionarios: **1 pip = 0,1** de precio; pips = diferencia de precio × 10.
-- Entrada inicial: BUY por debajo de la entrada señalada o SELL por encima se abre a mercado por ser mejor precio. Si el precio avanzó a favor hasta 9 pips, abre a mercado. Entre más de 9 y 15 pips, coloca una orden límite con 1 pip de mejora desde la cotización actual. Por encima de 15 pips, coloca una orden pendiente en el precio original. Las órdenes permanecen fijas; si el mercado se aleja 40 pips a favor sin llenarlas, se cancelan.
+- Entrada inicial: BUY por debajo de la entrada señalada o SELL por encima se abre a mercado por ser mejor precio. Si el precio avanzó a favor hasta 9 pips, abre a mercado. Entre más de 9 y 15 pips, coloca una orden límite con 1 pip de mejora desde la cotización actual. Por encima de 15 pips, coloca una orden pendiente en el precio original. Las órdenes iniciales permanecen fijas y vencen si el mercado se aleja 40 pips a favor sin llenarlas.
 - Antes de que se active una orden, la entrada inicial y la reentrada pueden competir usando las mismas reglas de entrada. Si la reentrada se activa primero, descarta la entrada inicial y, si luego alcanza su SL, la secuencia termina. Si la entrada inicial se activa primero, cancela cualquier pendiente de reentrada competidora, pero conserva la reentrada para el flujo normal después de que todas las órdenes iniciales cierren por SL. En ese momento vuelve a aplicar las reglas de entrada al precio de reentrada. Si ambas califican a mercado en el mismo instante, se prioriza la entrada inicial.
+- La pendiente de reentrada no vence por alejarse 40 pips mientras la entrada inicial siga pendiente o abierta. Si la entrada inicial termina sin un SL de pérdida, se cancela la reentrada; si todas las órdenes iniciales cierran por SL, la reentrada queda habilitada y entonces sí se aplica su límite de 40 pips.
 - Si la entrada inicial llega a +45 pips, cancela la reentrada y mueve el SL de la entrada a BE +3 pips.
-- Cada operación ignora el BE publicado. Al alcanzar +45 pips, mueve su SL a +3 pips a favor de su propia entrada; si una entrada inicial llega a ese umbral, cancela las reentradas y protege todas las posiciones iniciales que sigan abiertas. Al llegar a +100 pips, activa el Crucero, mueve el SL a +45 pips y lo sigue a 1,5 × ATR(14) M5. El SL nunca retrocede del piso de +45 pips.
+- Cada operación ignora el BE publicado. Al alcanzar +45 pips, mueve su SL a +3 pips a favor de su propia entrada y retira cualquier TP vigente; si una entrada inicial llega a ese umbral, cancela las reentradas y protege todas las posiciones iniciales que sigan abiertas. Al llegar a +100 pips, activa el Crucero, mueve el SL a +90 pips y lo sigue a 1,5 × ATR(14) M5. El SL nunca retrocede del piso de +90 pips.
 - Cada orden usa el lote configurado (por defecto 0,01). Con dos TP, abre una orden por TP, con el mismo SL del tramo; la reentrada usa la misma distribución. Si la posición se abrió antes de recibir los TP, sigue siendo una sola orden y usa el TP más cercano.
 - Una nueva señal del mismo lado con precios distintos es independiente; si repite los mismos precios, se ignora como duplicada. Las actualizaciones asociadas por respuesta se aplican a la señal original; si no responden a ella, se busca la señal activa más reciente del mismo lado.
-- «cancelada» o «cancelen» retira órdenes pendientes sin ejecutar; no cierra posiciones abiertas. Las ediciones se procesan inmediatamente. Los borrados esperan 60 segundos por si hay una corrección del experto.
+- «cancelada» o «cancelen» retira órdenes pendientes sin ejecutar; no cierra posiciones abiertas. «invalida» o «invalidada», con o sin tilde, cierra las posiciones y cancela las pendientes de la señal citada o, si no cita una, de la señal activa más reciente del grupo. Las ediciones se procesan inmediatamente. Los borrados esperan 60 segundos por si hay una corrección del experto.
 - Las señales que alcancen su primer TP antes de llenar una orden pendiente cancelan esa pendiente. Todos los cierres y modificaciones se gestionan en MT5; OroTelegramV2 debe permanecer abierto para supervisar BE, Crucero y caducidad. Si se detiene solo la lectura de Telegram, la supervisión de operaciones existentes continúa.
 - Crucero V2 y cierres por precio son parte de la estrategia fija; los antiguos interruptores de Crucero heredado y cierres por stickers no intervienen en estas señales.
 - La secuencia queda vinculada al número de cuenta y servidor donde se abrió. Si OroTelegramV2 se reinicia, comprueba la conexión y continúa supervisando solo al encontrar esa misma cuenta DEMO Hedge.
 - Telegram muestra el dinero y los pips **por orden**: potenciales para pendientes, flotantes al abrir/actualizar y realizados al cerrar.
+- Solo «Operación iniciada» y «Reentrada iniciada» llevan la tarjeta de seguimiento editable con precio del mercado, entrada, TP, SL, BE y resultado vivo. Las actualizaciones de niveles se reflejan en esa tarjeta; los demás avisos no llevan seguimiento. Al finalizar la señal, la tarjeta se borra. «Actualizar ahora» fuerza una consulta inmediata; el botón de frecuencia permite elegir 1, 2, 3, 5, 10, 30 o 60 segundos (3 por defecto). La preferencia se guarda en `%APPDATA%\OroTelegramV2`.
 
 ## Preparación
 
@@ -41,4 +43,3 @@ OroTelegramV2 conserva una carpeta de datos local distinta para no mezclar opera
 ## Versiones
 
 Las versiones se describen en [CHANGELOG.md](CHANGELOG.md). El archivo `VERSION` contiene la versión activa. La configuración V2 usa su propio directorio `%APPDATA%\OroTelegramV2`.
-

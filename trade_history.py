@@ -668,4 +668,3 @@ class TradeHistory:
                 (limit, offset),
             ).fetchall()
         return [dict(row) for row in rows], total
-

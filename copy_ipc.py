@@ -53,4 +53,3 @@ def send_observer_command(action: str, **details) -> str:
 
 def read_observer_command() -> dict:
     return _read("observer_command.json")
-

@@ -62,4 +62,3 @@ def save_sticker_action(path: str, document_id: int | str | None, action: str,
         encoding="utf-8",
     )
     temporary_path.replace(store_path)
-

@@ -44,4 +44,3 @@ if ($LASTEXITCODE -ne 0) { throw "No se pudo actualizar pip." }
 if ($LASTEXITCODE -ne 0) { throw "No se pudieron instalar las dependencias de OroTelegram." }
 
 Write-Host "OroTelegramV2 quedó preparado. Inicia con .\start.ps1." -ForegroundColor Green
-

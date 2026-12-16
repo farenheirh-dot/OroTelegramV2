@@ -16,4 +16,3 @@ if ($taskbar -ne [IntPtr]::Zero) {
 } else {
     Write-Host "No se encontró la barra principal de Windows."
 }
-

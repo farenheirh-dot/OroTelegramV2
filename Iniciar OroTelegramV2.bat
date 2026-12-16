@@ -32,4 +32,3 @@ echo.
 echo OroTelegramV2 no pudo iniciarse. Revisa el mensaje anterior.
 pause
 exit /b 1
-

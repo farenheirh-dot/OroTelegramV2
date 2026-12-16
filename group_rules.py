@@ -257,4 +257,3 @@ def _validate_store(data: dict) -> None:
             elif (not isinstance(rule.get("sticker_sha256"), str)
                   or not re.fullmatch(r"[a-f0-9]{64}", rule["sticker_sha256"])):
                 raise ValueError("Una regla de sticker contiene una huella no válida.")
-

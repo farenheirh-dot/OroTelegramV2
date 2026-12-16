@@ -5,4 +5,3 @@ mss
 pytesseract
 Telethon>=1.45,<2
 qrcode[pil]>=8.2,<9
-

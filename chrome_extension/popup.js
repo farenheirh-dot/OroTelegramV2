@@ -84,4 +84,3 @@ stopButton.addEventListener("click", async () => {
 });
 
 loadSettings();
-

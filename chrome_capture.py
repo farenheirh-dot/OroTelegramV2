@@ -130,4 +130,3 @@ class ChromeCaptureServer:
             self.server.shutdown()
             self.server.server_close()
             self.server = None
-

@@ -462,8 +462,10 @@ class VisionariosTradeManager:
                 existing["delete_pending_at"] = None
                 if message_id == existing.get("message_id"):
                     existing["entry_sl"] = float(signal["entry_sl"])
+                    existing["entry_be_published"] = signal.get("entry_be_published")
                     existing["reentry"] = signal.get("reentry")
                     existing["reentry_sl"] = signal.get("reentry_sl")
+                    existing["reentry_be_published"] = signal.get("reentry_be_published")
                     if signal.get("tp"):
                         existing["targets"] = list(signal["tp"])
                     updates_ok = self._apply_late_targets(existing, existing["targets"])
@@ -511,8 +513,10 @@ class VisionariosTradeManager:
                     )
                     if related or not existing.get("targets") or levels_changed:
                         existing["entry_sl"] = float(signal["entry_sl"])
+                        existing["entry_be_published"] = signal.get("entry_be_published")
                         existing["reentry"] = signal.get("reentry")
                         existing["reentry_sl"] = signal.get("reentry_sl")
+                        existing["reentry_be_published"] = signal.get("reentry_be_published")
                         updates_ok = True
                         if signal.get("tp"):
                             existing["targets"] = list(signal["tp"])
@@ -570,7 +574,9 @@ class VisionariosTradeManager:
             "side": side, "symbol": symbol, "volume": float(volume),
             "account_login": int(_account.login), "account_server": str(_account.server),
                 "entry": entry, "entry_sl": float(signal["entry_sl"]),
+                "entry_be_published": signal.get("entry_be_published"),
                 "reentry": signal.get("reentry"), "reentry_sl": signal.get("reentry_sl"),
+                "reentry_be_published": signal.get("reentry_be_published"),
                 "targets": targets,
                 "status": ("race_pending" if race_active else
                            "reentry_open" if winner == "reentry" and reentry_decision["kind"] == "market" else
@@ -694,8 +700,79 @@ class VisionariosTradeManager:
         if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
             return False
         if sl is not None: leg["sl"] = float(sl)
-        if tp is not None: leg["tp"] = float(tp) if float(tp) > 0 else None
+        if tp is not None:
+            if float(tp) > 0:
+                leg["tp"] = float(tp)
+                leg["signal_tp"] = float(tp)
+            else:
+                if leg.get("tp") is not None:
+                    leg["signal_tp"] = float(leg["tp"])
+                leg["tp"] = None
         return True
+
+    def manual_breakeven(self, chat_id, group_name, *, reply_to=None):
+        """Move open positions for one signal to each position's own entry."""
+        if not uses_visionarios_strategy(group_name):
+            return None
+        with self.lock:
+            eligible = []
+            for session in self.sessions.values():
+                if int(session.get("chat_id", 0)) != int(chat_id):
+                    continue
+                if normalize_group_name(session.get("group")) != normalize_group_name(group_name):
+                    continue
+                if reply_to is not None and int(session.get("message_id", -1)) != int(reply_to):
+                    continue
+                live_legs = []
+                legs = (session.get("initial", []) + session.get("reentry_orders", [])
+                        + session.get("race_losers", []))
+                for leg in legs:
+                    if leg.get("pending"):
+                        continue
+                    ticket = int(leg.get("ticket", 0) or 0)
+                    positions = mt5.positions_get(ticket=ticket) or () if mt5 and ticket else ()
+                    if positions:
+                        live_legs.extend((leg, position) for position in positions)
+                if live_legs:
+                    eligible.append((session, live_legs))
+
+            if not eligible:
+                return ("VISIONARIOS · la señal citada no tiene posiciones abiertas; "
+                        "no modifiqué otras órdenes." if reply_to is not None else
+                        "VISIONARIOS · no hay posiciones abiertas en una señal ejecutada de este grupo.")
+
+            session, live_legs = (eligible[0] if reply_to is not None else
+                                  max(eligible, key=lambda item: float(item[0].get("created_at", 0))))
+            account, info = self._demo(session["symbol"], session.get("account_login"),
+                                       session.get("account_server"))
+            point = float(info.point or 0)
+            moved = 0
+            already = 0
+            failed = 0
+            for leg, position in live_legs:
+                entry = float(position.price_open)
+                current_sl = float(position.sl or 0)
+                epsilon = point * 0.5
+                is_buy = position.type == mt5.POSITION_TYPE_BUY
+                protected = (current_sl > 0 and
+                             (current_sl >= entry - epsilon if is_buy
+                              else current_sl <= entry + epsilon))
+                if protected:
+                    already += 1
+                    continue
+                if self._modify_leg(leg, session, sl=entry):
+                    moved += 1
+                else:
+                    failed += 1
+            self._save()
+            side = session.get("side", "")
+            verb = "moví" if moved else "no necesité mover"
+            details = [f"{verb} {moved} SL a breakeven ({side})"]
+            if already:
+                details.append(f"{already} ya estaba(n) en BE o mejor")
+            if failed:
+                details.append(f"falló el cambio de {failed}; MT5 pudo rechazarlo por sus límites")
+            return "VISIONARIOS · " + "; ".join(details) + "."
 
     def _cancel_order(self, leg):
         ticket = int(leg.get("ticket", 0) or 0)
@@ -855,8 +932,10 @@ class VisionariosTradeManager:
         new_entry = float(signal["entry"])
         old["entry"] = new_entry
         old["entry_sl"] = float(signal["entry_sl"])
+        old["entry_be_published"] = signal.get("entry_be_published")
         old["reentry"] = signal.get("reentry")
         old["reentry_sl"] = signal.get("reentry_sl")
+        old["reentry_be_published"] = signal.get("reentry_be_published")
         old["targets"] = list(signal.get("tp") or [])
         new_key = self._key(chat_id, new_entry, old["side"])
         if new_key != old_key and new_key in self.sessions and self.sessions[new_key] is not old:
@@ -923,7 +1002,34 @@ class VisionariosTradeManager:
         leg["pending_price"] = float(price)
         return True
 
-    def _close_session(self, session, cause):
+    def invalidate_text(self, chat_id, group_name, text, *, reply_to=None):
+        """Close the cited or most recent active sequence after an invalidation notice."""
+        if not uses_visionarios_strategy(group_name):
+            return None
+        normalized = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", str(text or "")))
+        normalized = "".join(char for char in normalized if not unicodedata.combining(char)).casefold()
+        if not re.search(r"\b(?:invalida|invalidada)\b", normalized):
+            return None
+
+        with self.lock:
+            candidates = [session for session in self.sessions.values()
+                          if int(session.get("chat_id", 0)) == int(chat_id)
+                          and normalize_group_name(session.get("group")) == normalize_group_name(group_name)
+                          and session.get("status") not in {"closed", "cancelled"}]
+            if reply_to is not None:
+                candidates = [session for session in candidates
+                              if int(session.get("message_id", -1)) == int(reply_to)]
+            if not candidates:
+                return None
+            session = max(candidates, key=lambda item: float(item.get("created_at", 0)))
+            if not self._close_session(session, "Señal Invalidada", notify_closures=False):
+                self._emit("visionarios_invalidation_failed", session)
+                return ("VISIONARIOS · señal invalidada, pero MT5 no confirmó todos los cierres "
+                        "o cancelaciones; revisa las órdenes.")
+            self._emit("visionarios_invalidated", session)
+            return "VISIONARIOS · señal invalidada; cerré las posiciones y cancelé las pendientes."
+
+    def _close_session(self, session, cause, *, notify_closures=True):
         self._demo(session["symbol"], session.get("account_login"), session.get("account_server"))
         success = True
         for leg in session["initial"] + session["reentry_orders"] + session.get("race_losers", []):
@@ -979,8 +1085,9 @@ class VisionariosTradeManager:
                     leg["realized_pips"] = float(details.get("pips") or 0)
                     leg["closed_at"] = time.time()
                     leg["exit_reason"] = "signal_closed"
-                    self._emit("visionarios_leg_closed", session, leg,
-                               closure_cause=cause, **details)
+                    if notify_closures:
+                        self._emit("visionarios_leg_closed", session, leg,
+                                   closure_cause=cause, **details)
                     leg["notified_exit"] = True
             self._save()
         return success
@@ -1046,24 +1153,92 @@ class VisionariosTradeManager:
                     leg["pending"] = False
                     leg["exit_reason"] = "cancelled"
 
+    def _initial_is_pending_or_open(self, session):
+        """Whether any initial entry leg can still activate or remains open."""
+        for initial_leg in session.get("initial", []):
+            ticket = int(initial_leg.get("ticket", 0) or 0)
+            if initial_leg.get("pending") and ticket and mt5.orders_get(ticket=ticket):
+                return True
+            if ticket and mt5.positions_get(ticket=ticket):
+                return True
+        return False
+
+    def _initial_closed_by_sl(self, session):
+        initial = session.get("initial", [])
+        if not initial or session.get("cancel_reentry") or session.get("initial_be_triggered"):
+            return False
+        for leg in initial:
+            reason = leg.get("exit_reason") or self._history_reason(leg)
+            if reason != "sl":
+                return False
+            realized_pips = leg.get("realized_pips")
+            if realized_pips is None:
+                details = self._exit_details(leg, session)
+                if not details:
+                    return None
+                realized_pips = float(details.get("pips") or 0)
+                leg["realized_pips"] = realized_pips
+                leg["realized_profit"] = float(details.get("profit") or 0)
+            if float(realized_pips) >= 0:
+                return False
+        return True
+
     def _manage_leg(self, session, leg, nowquote, atr):
         pending_ref = float(leg.get("pending_price", session.get("pending_ref", session["entry"])) or 0)
         self._promote_filled(leg, session)
         if leg.get("pending"):
+            if leg.get("stage") == "reentry":
+                if self._initial_is_pending_or_open(session):
+                    # Keep the safety reentry waiting while the initial entry is
+                    # still pending or open. Its 40-pip expiry starts only after
+                    # the initial sequence has actually closed by SL.
+                    return
+                initial_sl_confirmed = self._initial_closed_by_sl(session)
+                if initial_sl_confirmed is None:
+                    return
+                if not initial_sl_confirmed:
+                    # The initial entry ended without an SL, so this reentry is
+                    # no longer a valid safety order.
+                    if self._cancel_order(leg):
+                        session["cancel_reentry"] = True
+                        initial_had_execution = any(
+                            item.get("position_id") or item.get("entry_price")
+                            for item in session.get("initial", [])
+                        )
+                        if initial_had_execution:
+                            self._emit("visionarios_reentry_cancelled", session, leg)
+                    return
             quote = nowquote[1] if session["side"] == "BUY" else nowquote[0]
             if pending_expired(session["side"], pending_ref, quote):
                 favorable = ((quote-pending_ref) if session["side"] == "BUY"
                              else (pending_ref-quote)) * PIPS_PER_PRICE_UNIT
                 if self._cancel_order(leg):
                     leg["exit_reason"] = "expired_40_pips"
-                    if leg.get("stage") == "reentry" and session.get("race_active"):
-                        session["cancel_reentry"] = True
+                    if session.get("race_active"):
+                        session["race_active"] = False
+                        if leg.get("stage") == "reentry":
+                            # The reentry candidate expired; keep tracking the
+                            # initial candidate if it is still pending or open.
+                            session["cancel_reentry"] = True
+                            if session.get("initial"):
+                                session["status"] = "initial_open"
+                        else:
+                            # The initial candidate expired; the reentry may
+                            # still win the race and remains supervised.
+                            session["initial_discarded"] = True
+                            if session.get("reentry_orders"):
+                                session["status"] = "reentry_open"
                     self._emit("visionarios_pending_expired", session, leg, pips=favorable)
             return
         ticket = int(leg.get("ticket", 0) or 0)
         positions = mt5.positions_get(ticket=ticket) or ()
         if not positions:
-            leg["exit_reason"] = leg.get("exit_reason") or self._history_reason(leg) or "closed"
+            detected_reason = leg.get("exit_reason") or self._history_reason(leg) or "closed"
+            # MT5 reports a trailing-stop execution as DEAL_REASON_SL too.
+            # Once cruise is armed, classify that stop as a cruise close.
+            if detected_reason == "sl" and leg.get("cruise"):
+                detected_reason = "cruise"
+            leg["exit_reason"] = detected_reason
             if not leg.get("notified_exit"):
                 details = self._exit_details(leg, session)
                 if details:
@@ -1102,11 +1277,20 @@ class VisionariosTradeManager:
                     if pending.get("pending"):
                         self._cancel_order(pending)
             stop = entry + price_delta_for_pips(3) if is_buy else entry - price_delta_for_pips(3)
-            if self._modify_leg(leg, session, sl=stop):
+            # Remove any fixed TP at +45 so the position remains open for the
+            # +100 cruise trigger and can then be managed by the trailing SL.
+            tp_update = 0 if float(getattr(pos, "tp", 0) or 0) > 0 else None
+            if self._modify_leg(leg, session, sl=stop, tp=tp_update):
                 leg["be_done"] = True
                 self._emit("visionarios_be", session, leg)
         if pips >= 100 and not leg.get("cruise"):
+            # At +100 pips, remove the fixed TP and install the +90-pip floor
+            # in the same MT5 request before enabling the dynamic cruise.
+            floor = entry + price_delta_for_pips(90) if is_buy else entry - price_delta_for_pips(90)
+            if not self._modify_leg(leg, session, sl=floor, tp=0):
+                return
             leg["cruise"] = True
+            leg["best"] = nowquote[0] if is_buy else nowquote[1]
             self._emit("visionarios_cruise", session, leg)
         if leg.get("cruise"):
             if atr <= 0:
@@ -1114,7 +1298,7 @@ class VisionariosTradeManager:
             favorable_quote = nowquote[0] if is_buy else nowquote[1]
             prior = leg.get("best")
             leg["best"] = max(float(prior), favorable_quote) if is_buy and prior is not None else min(float(prior), favorable_quote) if prior is not None else favorable_quote
-            floor = entry + price_delta_for_pips(45) if is_buy else entry - price_delta_for_pips(45)
+            floor = entry + price_delta_for_pips(90) if is_buy else entry - price_delta_for_pips(90)
             trailing = float(leg["best"]) - atr * 1.5 if is_buy else float(leg["best"]) + atr * 1.5
             candidate = max(floor, trailing) if is_buy else min(floor, trailing)
             current_sl = float(getattr(pos, "sl", 0) or 0)
@@ -1123,11 +1307,11 @@ class VisionariosTradeManager:
             min_dist = max(float(info.trade_stops_level or 0) * point,
                            float(info.trade_freeze_level or 0) * point, point)
             allowable = quote - min_dist if is_buy else quote + min_dist
-            # If the broker's stop distance prevents the +45 floor, wait instead
+            # If the broker's stop distance prevents the +90 floor, wait instead
             # of placing a weaker stop that would violate the promised floor.
             floor_is_valid = allowable >= floor if is_buy else allowable <= floor
             if not floor_is_valid:
-                if pips > 45:
+                if pips > 90:
                     self._close_position_leg(session, leg, "cruise_floor")
                 return
             candidate = min(candidate, allowable) if is_buy else max(candidate, allowable)
@@ -1161,8 +1345,22 @@ class VisionariosTradeManager:
                 entry = float(item.get("entry_price") or item.get("pending_price") or session.get("entry") or 0)
                 try:
                     action = mt5.ORDER_TYPE_BUY if session["side"] == "BUY" else mt5.ORDER_TYPE_SELL
-                    if item.get("tp") is not None:
-                        value = mt5.order_calc_profit(action, session["symbol"], float(item.get("volume") or session["volume"]), entry, float(item["tp"]))
+                    stage = str(item.get("stage", "initial")).casefold()
+                    published_be = session.get("reentry_be_published") if stage == "reentry" else session.get("entry_be_published")
+                    managed_be = entry + (0.3 if session["side"] == "BUY" else -0.3)
+                    be_price = float(published_be) if published_be is not None else managed_be
+                    item["be_price"] = be_price
+                    item["be_published"] = published_be is not None
+                    item["be_pips"] = ((be_price-entry) if session["side"] == "BUY" else (entry-be_price)) * PIPS_PER_PRICE_UNIT
+                    be_value = mt5.order_calc_profit(action, session["symbol"], float(item.get("volume") or session["volume"]), entry, be_price)
+                    item["be_profit_est"] = float(be_value) if be_value is not None else None
+                    planned_tp = item.get("signal_tp") or item.get("tp")
+                    if planned_tp is None:
+                        planned_tp = self._target_for_leg(session, item, session.get("targets") or [])
+                    item["signal_tp"] = planned_tp
+                    item["tp_active"] = item.get("tp") is not None
+                    if planned_tp is not None:
+                        value = mt5.order_calc_profit(action, session["symbol"], float(item.get("volume") or session["volume"]), entry, float(planned_tp))
                         item["tp_profit_est"] = float(value) if value is not None else None
                     if item.get("sl") is not None:
                         value = mt5.order_calc_profit(action, session["symbol"], float(item.get("volume") or session["volume"]), entry, float(item["sl"]))
@@ -1177,28 +1375,199 @@ class VisionariosTradeManager:
             event_leg = next((item for item in report_legs
                               if leg and item.get("comment") == leg.get("comment")),
                              dict(leg or {}))
-            self.notify({"type": kind, "chat_id": session["chat_id"],
-                         "message_id": session["message_id"], "side": session["side"],
-                         "symbol": session["symbol"], "volume": session["volume"],
-                         "entry": session["entry"], "targets": session["targets"],
-                         "reentry": session.get("reentry"),
-                         "reentry_sl": session.get("reentry_sl"),
-                         "group_name": session.get("group"),
-                         "legs": report_legs,
-                         "race_active": bool(session.get("race_active")),
-                         "race_winner": session.get("race_winner"),
-                         "activation_role": session.get("race_winner"),
-                         "currency": str((mt5.account_info() or object()).currency) if mt5 and mt5.account_info() else "USD",
-                         "leg": event_leg, "strategy": "visionarios", **extra})
+            event = {"type": kind, "chat_id": session["chat_id"],
+                     "message_id": session["message_id"], "side": session["side"],
+                     "symbol": session["symbol"], "volume": session["volume"],
+                     "entry": session["entry"], "targets": session["targets"],
+                     "reentry": session.get("reentry"),
+                     "reentry_sl": session.get("reentry_sl"),
+                     "entry_sl": session.get("entry_sl"),
+                     "entry_be_published": session.get("entry_be_published"),
+                     "reentry_be_published": session.get("reentry_be_published"),
+                     "group_name": session.get("group"),
+                     "legs": report_legs,
+                     "race_active": bool(session.get("race_active")),
+                     "race_winner": session.get("race_winner"),
+                     "activation_role": session.get("race_winner"),
+                     "currency": str((mt5.account_info() or object()).currency) if mt5 and mt5.account_info() else "USD",
+                     "leg": event_leg, "strategy": "visionarios", **extra}
+            if quote is not None:
+                event["market_price"] = quote
+                event["market_price_basis"] = "Bid" if session["side"] == "BUY" else "Ask"
+                info = mt5.symbol_info(session["symbol"])
+                if info is not None:
+                    event["market_price_digits"] = int(info.digits)
+            self.notify(event)
+
+    def _terminal_recovery_role(self, session):
+        """Find an MT5 execution that a terminal local session failed to report."""
+        if not mt5:
+            return None
+        stages = (
+            ("initial", session.get("initial", [])),
+            ("reentry", session.get("reentry_orders", [])),
+            ("initial", session.get("race_losers", [])),
+        )
+        for role, legs in stages:
+            for leg in legs:
+                ticket = int(leg.get("ticket", 0) or 0)
+                if not ticket:
+                    continue
+                if mt5.positions_get(ticket=ticket):
+                    return role
+                if leg.get("pending"):
+                    if mt5.orders_get(ticket=ticket):
+                        return role
+                    history_orders = mt5.history_orders_get(ticket=ticket) or ()
+                    if any(int(getattr(order, "position_id", 0) or 0) for order in history_orders):
+                        return role
+                if leg.get("position_id") or leg.get("entry_price"):
+                    if leg.get("notified_exit"):
+                        return role
+                    if self._exit_details(leg, session):
+                        return role
+        return None
+
+    def live_status(self):
+        """Read a compact MT5 snapshot for active signal sequences."""
+        with self.lock:
+            snapshots = []
+            for session in self.sessions.values():
+                if session.get("status") in {"closed", "cancelled"}:
+                    continue
+                try:
+                    self._demo(session["symbol"], session.get("account_login"),
+                               session.get("account_server"))
+                    tick = mt5.symbol_info_tick(session["symbol"])
+                    info = mt5.symbol_info(session["symbol"])
+                    if tick is None or info is None:
+                        raise RuntimeError(f"sin cotización disponible para {session['symbol']}")
+                    side = str(session.get("side") or "").upper()
+                    quote = float(tick.bid if side == "BUY" else tick.ask)
+                    action = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
+                    legs = []
+                    all_legs = (session.get("initial", []) + session.get("reentry_orders", [])
+                                + session.get("race_losers", []))
+                    for leg in all_legs:
+                        ticket = int(leg.get("ticket", 0) or 0)
+                        pending = bool(leg.get("pending") and ticket
+                                       and (mt5.orders_get(ticket=ticket) or ()))
+                        positions = mt5.positions_get(ticket=ticket) or () if ticket else ()
+                        position = positions[0] if positions else None
+                        if not pending and position is None:
+                            continue
+                        entry = float(position.price_open if position is not None
+                                      else leg.get("pending_price") or session.get("entry") or 0)
+                        sl = float(position.sl) if position is not None and position.sl else leg.get("sl")
+                        live_tp = float(position.tp) if position is not None and position.tp else None
+                        signal_tp = leg.get("signal_tp") or live_tp or leg.get("tp")
+                        if signal_tp is None:
+                            signal_tp = self._target_for_leg(session, leg, session.get("targets") or [])
+                        published_be = (session.get("reentry_be_published")
+                                        if str(leg.get("stage", "initial")) == "reentry"
+                                        else session.get("entry_be_published"))
+                        be_price = float(published_be) if published_be is not None else (
+                            entry + (0.3 if side == "BUY" else -0.3)
+                        )
+                        leg_data = {
+                            "stage": str(leg.get("stage") or "initial"),
+                            "tp_index": int(leg.get("tp_index") or 1),
+                            "state": "pending" if pending else "open",
+                            "entry": entry,
+                            "tp": float(signal_tp) if signal_tp is not None else None,
+                            "tp_active": live_tp is not None if position is not None else leg.get("tp") is not None,
+                            "sl": float(sl) if sl is not None else None,
+                            "be": be_price,
+                            "be_published": published_be is not None,
+                            "market_price": quote,
+                            "digits": int(info.digits),
+                            "pips": ((quote-entry) if side == "BUY" else (entry-quote)) * PIPS_PER_PRICE_UNIT,
+                            "profit": None,
+                        }
+                        volume = float(position.volume if position is not None
+                                       else leg.get("volume") or session.get("volume") or 0)
+                        for field, price in (("tp_profit", signal_tp), ("sl_profit", sl),
+                                             ("be_profit", be_price)):
+                            if price is None:
+                                leg_data[field] = None
+                                continue
+                            try:
+                                result = mt5.order_calc_profit(
+                                    action, session["symbol"], volume, entry, float(price),
+                                )
+                                leg_data[field] = float(result) if result is not None else None
+                            except Exception:
+                                leg_data[field] = None
+                        if position is not None:
+                            try:
+                                result = mt5.order_calc_profit(
+                                    action, session["symbol"], float(position.volume), entry, quote,
+                                )
+                                leg_data["profit"] = float(result) if result is not None else None
+                            except Exception:
+                                pass
+                        else:
+                            leg_data["distance_pips"] = ((quote-entry) if side == "BUY" else (entry-quote)) * PIPS_PER_PRICE_UNIT
+                        legs.append(leg_data)
+
+                    if not legs:
+                        waiting_reentry = bool(session.get("waiting_reentry"))
+                        entry = float((session.get("reentry") if waiting_reentry else session.get("entry")) or 0)
+                        legs.append({
+                            "stage": "reentry" if waiting_reentry else "initial",
+                            "tp_index": 1, "state": "waiting",
+                            "entry": entry,
+                            "tp": None,
+                            "tp_active": False,
+                            "sl": session.get("reentry_sl") if waiting_reentry else session.get("entry_sl"),
+                            "be": (session.get("reentry_be_published") if waiting_reentry
+                                   else session.get("entry_be_published")) or entry + (0.3 if side == "BUY" else -0.3),
+                            "be_published": (session.get("reentry_be_published") if waiting_reentry
+                                             else session.get("entry_be_published")) is not None,
+                            "market_price": quote, "digits": int(info.digits),
+                            "distance_pips": ((quote-entry) if side == "BUY" else (entry-quote)) * PIPS_PER_PRICE_UNIT,
+                        })
+                    if not legs:
+                        continue
+                    snapshots.append({
+                        "session_key": str(session.get("key") or ""),
+                        "chat_id": int(session["chat_id"]),
+                        "message_id": int(session["message_id"]),
+                        "group_name": str(session.get("group") or ""),
+                        "side": side,
+                        "symbol": str(session["symbol"]),
+                        "status": str(session.get("status") or "active"),
+                        "target_count": len(session.get("targets") or []),
+                        "currency": str((mt5.account_info() or object()).currency) if mt5.account_info() else "USD",
+                        "market_price": quote,
+                        "digits": int(info.digits),
+                        "legs": legs,
+                    })
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"No pude leer el estado en MT5 para {session.get('group', 'la señal')}: {exc}"
+                    ) from exc
+            return snapshots
 
     def poll(self):
         with self.lock:
             outcomes = []
             for session in list(self.sessions.values()):
-                if session.get("status") in {"closed", "cancelled"}: continue
+                was_terminal = session.get("status") in {"closed", "cancelled"}
+                if was_terminal and (session.get("close_notified") or session.get("final_cause")):
+                    continue
                 try:
                     self._demo(session["symbol"], session.get("account_login"),
                                session.get("account_server"))
+                    if was_terminal:
+                        recovery_role = self._terminal_recovery_role(session)
+                        if not recovery_role:
+                            continue
+                        # Older versions could mark a whole race as cancelled
+                        # when only one pending leg expired. Resume MT5
+                        # reconciliation so its fill/exit is recorded once.
+                        session["status"] = f"{recovery_role}_open"
+                        session["race_active"] = False
                     delete_at = session.get("delete_pending_at")
                     if delete_at and time.time() - float(delete_at) >= 60:
                         replacement = any(other is not session and other["chat_id"] == session["chat_id"]
@@ -1301,7 +1670,18 @@ class VisionariosTradeManager:
                         leg.get("exit_reason") in {"expired_40_pips", "cancelled", "target_before_fill"} and not leg.get("pending")
                         for leg in session["reentry_orders"]
                     ) and not any(mt5.positions_get(ticket=int(leg.get("ticket", 0) or 0)) for leg in session["reentry_orders"]):
-                        session["status"] = "cancelled"
+                        initial_has_execution = any(
+                            leg.get("pending") or leg.get("position_id") or leg.get("entry_price")
+                            or mt5.positions_get(ticket=int(leg.get("ticket", 0) or 0))
+                            for leg in session["initial"]
+                        )
+                        if initial_has_execution:
+                            # A cancelled reentry does not terminate an initial
+                            # order that is still live or needs exit reporting.
+                            if session["initial"]:
+                                session["status"] = "initial_open"
+                        else:
+                            session["status"] = "cancelled"
                     if (pending_all and not session.get("race_losers")
                             and all((not leg.get("pending") and (leg.get("exit_reason") or self._history_reason(leg))) for leg in pending_all)
                             and not session.get("waiting_reentry")):
@@ -1320,19 +1700,23 @@ class VisionariosTradeManager:
                             session["status"] = "closed"
                         if details_ready and not session.get("close_notified"):
                             if had_position:
+                                filled_legs = [
+                                    leg for leg in pending_all
+                                    if leg.get("position_id") or leg.get("entry_price")
+                                ]
                                 reasons = {str(leg.get("exit_reason") or "")
-                                           for leg in pending_all}
+                                           for leg in filled_legs}
                                 if session.get("final_cause"):
                                     outcome = str(session["final_cause"])
                                 elif reasons == {"tp"}:
                                     outcome = "TP alcanzado"
+                                elif "cruise" in reasons or "cruise_floor" in reasons:
+                                    outcome = "TP por Crucero"
                                 elif "sl" in reasons and all(
                                     float(leg.get("realized_pips") or 0) >= 0
-                                    for leg in pending_all
+                                    for leg in filled_legs
                                 ):
                                     outcome = "BreakEven"
-                                elif "cruise_floor" in reasons:
-                                    outcome = "TP por Crucero"
                                 elif "sl" in reasons:
                                     outcome = "SL"
                                 else:
@@ -1457,4 +1841,3 @@ class VisionariosTradeManager:
             if session.get("status") not in {"closed", "cancelled"}:
                 return "in_progress"
             return "closed" if had_orders else "ignored"
-

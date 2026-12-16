@@ -1367,4 +1367,3 @@ class GoldControl:
 
 if __name__ == "__main__":
     GoldControl()
-

@@ -243,4 +243,3 @@ class CopyExecution:
             f"BE {be_moved['buy'] + be_moved['sell']}"
         )
         return summary
-

@@ -1206,4 +1206,3 @@ if __name__ == "__main__":
     finally:
         if observer_mutex and os.name == "nt":
             ctypes.windll.kernel32.CloseHandle(observer_mutex)
-

@@ -9,4 +9,3 @@ if (Test-Path -LiteralPath $venvPython) {
 
 Write-Host "No está preparado el entorno. Ejecuta .\setup.ps1 primero." -ForegroundColor Yellow
 Read-Host "Pulsa Enter para cerrar"
-

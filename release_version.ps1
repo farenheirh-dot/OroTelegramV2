@@ -1,4 +1,4 @@
-[CmdletBinding(DefaultParameterSetName = 'Nueva')]
+﻿[CmdletBinding(DefaultParameterSetName = 'Nueva')]
 param(
     [Parameter(Mandatory = $true, ParameterSetName = 'Nueva')]
     [string]$Version,
@@ -81,4 +81,3 @@ if ($LASTEXITCODE -eq 0) {
 Invoke-Git -Arguments @('commit', '-m', "Release $tag")
 Invoke-Git -Arguments @('tag', '-a', $tag, '-m', "OroTelegram $tag")
 Write-Host "Versión $tag guardada. Para revisar las versiones: git tag --list" -ForegroundColor Green
-

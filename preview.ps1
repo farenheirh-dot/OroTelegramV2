@@ -1,4 +1,4 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -265,4 +265,3 @@ if ($script:TaskbarHwnd -ne [IntPtr]::Zero) {
     }
 }
 [System.Windows.Forms.Application]::Run()
-

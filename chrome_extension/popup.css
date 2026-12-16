@@ -12,4 +12,3 @@ button.select { width: 100%; margin-top: 12px; background: #34424f; }
 button:disabled { opacity: .45; cursor: default; }
 #status { margin-top: 12px; min-height: 18px; color: #57d99a; font-size: 12px; }
 .crop { margin-top: 6px; color: #9aa6b2; font-size: 11px; }
-

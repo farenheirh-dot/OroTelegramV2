@@ -27,6 +27,8 @@ MEDIA_DIR = APP_DIR / "media"
 MAX_STICKER_BYTES = 20 * 1024 * 1024
 GROUPS_PER_PAGE = 10
 DAILY_REPORT_STATE_FILE = APP_DIR / "daily_report_state.json"
+LIVE_TRACKING_SETTINGS_FILE = APP_DIR / "live_tracking_settings.json"
+LIVE_TRACKERS_FILE = APP_DIR / "live_tracking_messages.json"
 BOGOTA_TZ = timezone(timedelta(hours=-5))
 
 
@@ -53,7 +55,48 @@ class TelegramControlBot:
         self.pending_confirmations: dict[str, tuple[str, float]] = {}
         self._pending_sl_notifications: dict[tuple[str, str], dict] = {}
         self._notification_lock = asyncio.Lock()
+        self._live_trackers: dict[str, dict] = self._load_live_trackers()
+        self._live_update_interval = self._load_live_update_interval()
+        self._live_update_task: asyncio.Task | None = None
         self.running = False
+
+    @staticmethod
+    def _load_live_update_interval() -> int:
+        try:
+            data = json.loads(LIVE_TRACKING_SETTINGS_FILE.read_text(encoding="utf-8"))
+            return max(1, min(60, int(data.get("interval_seconds", 3))))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return 3
+
+    def _save_live_update_interval(self) -> None:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        LIVE_TRACKING_SETTINGS_FILE.write_text(
+            json.dumps({"interval_seconds": self._live_update_interval}, indent=2),
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def _load_live_trackers() -> dict[str, dict]:
+        try:
+            raw = json.loads(LIVE_TRACKERS_FILE.read_text(encoding="utf-8"))
+            trackers = {}
+            for key, item in raw.items():
+                signal_key = item.get("signal_key") or []
+                if len(signal_key) != 2:
+                    continue
+                item["signal_key"] = (int(signal_key[0]), int(signal_key[1]))
+                trackers[str(key)] = item
+            return trackers
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return {}
+
+    def _save_live_trackers(self) -> None:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        raw = {
+            key: {**value, "signal_key": list(value["signal_key"])}
+            for key, value in self._live_trackers.items()
+        }
+        LIVE_TRACKERS_FILE.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _api_call(self, method: str, payload: dict | None = None) -> dict:
         url = f"https://api.telegram.org/bot{self.token}/{method}"
@@ -99,6 +142,7 @@ class TelegramControlBot:
                            if self.pairing_code
                            else "Control remoto de Telegram conectado.")
             daily_report_task = asyncio.create_task(self._daily_report_loop())
+            self._live_update_task = asyncio.create_task(self._live_update_loop())
             while self.running:
                 try:
                     payload = {
@@ -133,6 +177,13 @@ class TelegramControlBot:
                     await daily_report_task
                 except asyncio.CancelledError:
                     pass
+            if self._live_update_task:
+                self._live_update_task.cancel()
+                try:
+                    await self._live_update_task
+                except asyncio.CancelledError:
+                    pass
+                self._live_update_task = None
             for path in self.pending_stickers.values():
                 try:
                     path.unlink(missing_ok=True)
@@ -249,9 +300,44 @@ class TelegramControlBot:
             if query_id:
                 await self._answer_callback(query_id, "No autorizado.")
             return
-        if query_id:
-            await self._answer_callback(query_id)
         data = str(callback.get("data") or "")
+        if query_id:
+            await self._answer_callback(
+                query_id,
+                "Consultando estado…" if data.startswith("live:r:") else None,
+            )
+        if data.startswith("live:r:"):
+            tracker_id = data.split(":", 2)[2]
+            await self._refresh_live_tracker(tracker_id, force=True)
+            return
+        if data.startswith("live:f:"):
+            tracker_id = data.split(":", 2)[2]
+            tracker = self._live_trackers.get(tracker_id)
+            if tracker:
+                await self._api("editMessageReplyMarkup", {
+                    "chat_id": tracker["chat_id"],
+                    "message_id": tracker["telegram_message_id"],
+                    "reply_markup": self._live_frequency_keyboard(tracker_id),
+                })
+            return
+        if data.startswith("live:b:"):
+            tracker_id = data.split(":", 2)[2]
+            await self._restore_live_keyboard(tracker_id)
+            return
+        if data.startswith("live:s:"):
+            _, _, interval_text, tracker_id = data.split(":", 3)
+            try:
+                interval = max(1, min(60, int(interval_text)))
+            except ValueError:
+                return
+            self._live_update_interval = interval
+            try:
+                self._save_live_update_interval()
+            except OSError as exc:
+                self.on_status(f"No pude guardar la frecuencia del seguimiento: {exc}")
+            await self._restore_live_keyboard(tracker_id)
+            await self._refresh_live_tracker(tracker_id, force=True)
+            return
         if data == "home":
             await self._send_menu(chat_id)
         elif data == "status":
@@ -894,13 +980,13 @@ class TelegramControlBot:
     async def _send_message(
         self, chat_id: int, text: str, reply_markup: dict | None = None,
         parse_mode: str | None = None,
-    ) -> None:
+    ) -> dict:
         payload = {"chat_id": chat_id, "text": text}
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         if parse_mode is not None:
             payload["parse_mode"] = parse_mode
-        await self._api("sendMessage", payload)
+        return await self._api("sendMessage", payload)
 
     @classmethod
     def _append_closing_details(
@@ -948,6 +1034,14 @@ class TelegramControlBot:
             f"💰 <b>Divisa</b>: {escape(str(event.get('symbol') or '?'))}",
             "🖥️ <b>Real/Demo</b>: DEMO",
         ])
+        market_price = event.get("market_price")
+        if market_price is not None:
+            try:
+                digits = max(0, min(8, int(event.get("market_price_digits", 2))))
+                rendered = f"{float(market_price):.{digits}f}"
+                lines.append(f"💹 <b>Precio del mercado</b>: {rendered}")
+            except (TypeError, ValueError):
+                pass
         return "\n".join(lines)
 
     @classmethod
@@ -991,6 +1085,52 @@ class TelegramControlBot:
             parts.append(f"({float(pips):+.0f})")
         return " " + " ".join(parts) if parts else ""
 
+    @classmethod
+    def _format_visionarios_level_block(cls, event: dict, leg: dict) -> list[str]:
+        side = str(event.get("side") or "").upper()
+        currency = str(event.get("currency") or "USD")
+        multiple_targets = len(event.get("targets") or []) > 1
+        tp_name = f"TP{int(leg.get('tp_index') or 1)}" if multiple_targets else "TP"
+        entry = leg.get("entry_price") or leg.get("pending_price")
+        if entry is None:
+            entry = event.get("reentry") if leg.get("stage") == "reentry" else event.get("entry")
+        if entry is None:
+            return []
+        entry = float(entry)
+        sign = 1.0 if side == "BUY" else -1.0
+        lines = [f"📍 <b>Entrada</b>: {entry:g}"]
+
+        target = leg.get("signal_tp", leg.get("tp"))
+        if target is not None:
+            target = float(target)
+            pips = ((target - entry) if side == "BUY" else (entry - target)) * 10
+            suffix = cls._visionarios_result_suffix(leg.get("tp_profit_est"), pips, currency)
+            label = tp_name if leg.get("tp_active", leg.get("tp") is not None) else f"{tp_name} señal"
+            lines.append(f"├ 🎯 <b>{label}</b>: {target:g}{suffix}")
+            if not leg.get("tp_active", leg.get("tp") is not None):
+                lines[-1] += " <i>(retirado de MT5)</i>"
+        else:
+            lines.append(f"├ 🎯 <b>{tp_name}</b>: Pendiente")
+
+        stop = leg.get("sl")
+        if stop is not None:
+            stop = float(stop)
+            pips = ((stop - entry) if side == "BUY" else (entry - stop)) * 10
+            suffix = cls._visionarios_result_suffix(leg.get("sl_profit_est"), pips, currency)
+            lines.append(f"├ ❌ <b>SL</b>: {stop:g}{suffix}")
+        else:
+            lines.append("├ ❌ <b>SL</b>: Pendiente")
+
+        be = leg.get("be_price")
+        if be is None:
+            be = entry + sign * 0.3
+        be = float(be)
+        be_pips = ((be - entry) if side == "BUY" else (entry - be)) * 10
+        suffix = cls._visionarios_result_suffix(leg.get("be_profit_est"), be_pips, currency)
+        be_label = "BE" if leg.get("be_published") else "BE gestión"
+        lines.append(f"└ 🔒 <b>{be_label}</b>: {be:g}{suffix}")
+        return lines
+
     @staticmethod
     def format_trade_notification(event: dict) -> str | None:
         event_type = event.get("type")
@@ -1022,22 +1162,7 @@ class TelegramControlBot:
                         lines.append(f"\n📋 <b>{stage_name}" + (f" · {tp_name}" if not single_target else "") + "</b>")
                     if leg.get("pending"):
                         lines.append(f"⏳ <b>Entrada pendiente</b>: {float(leg.get('pending_price') or entry):g}")
-                    else:
-                        lines.append(f"📍 <b>Entrada</b>: {entry:g}")
-                    target = leg.get("tp")
-                    if target is not None:
-                        tp_pips = abs(float(target) - entry) * 10
-                        suffix = TelegramControlBot._visionarios_result_suffix(
-                            leg.get("tp_profit_est"), tp_pips, currency,
-                        )
-                        lines.append(f"🎯 <b>{tp_name}</b>: {float(target):g}{suffix}")
-                    stop = leg.get("sl")
-                    if stop is not None:
-                        sl_pips = -abs(float(stop) - entry) * 10
-                        suffix = TelegramControlBot._visionarios_result_suffix(
-                            leg.get("sl_profit_est"), sl_pips, currency,
-                        )
-                        lines.append(f"🛑 <b>SL</b>: {float(stop):g}{suffix}")
+                    lines.extend(TelegramControlBot._format_visionarios_level_block(event, leg))
                 return "\n".join(lines)
             if event_type == "visionarios_reentry_pending":
                 lines = [f"🔄 <b>Reentrada programada</b>", "", common,
@@ -1062,7 +1187,7 @@ class TelegramControlBot:
                 leg = event.get("leg") or {}
                 entry = float(leg.get("entry_price") or event.get("entry") or 0)
                 tp, sl = leg.get("tp"), leg.get("sl")
-                title = "Reentrada pendiente activada" if leg.get("stage") == "reentry" else "Orden pendiente activada"
+                title = "Reentrada iniciada" if leg.get("stage") == "reentry" else "Operación iniciada"
                 lines = [f"⚡ <b>{title}</b>", "", common,
                          f"📍 <b>Entrada</b>: {entry:g}"]
                 if tp is not None:
@@ -1089,12 +1214,21 @@ class TelegramControlBot:
                 return (f"⌛ <b>{title}</b>\n\n{common}\n"
                         f"📍 <b>Precio pendiente</b>: {float(leg.get('pending_price') or event.get('entry') or 0):g}\n"
                         f"💵 <b>Dinero realizado</b>: $0.00 {currency}")
+            if event_type == "visionarios_reentry_cancelled":
+                return (f"⌛ <b>Reentrada pendiente cancelada</b>\n\n{common}\n"
+                        "📋 <b>Motivo</b>: La entrada inicial terminó sin alcanzar el SL.")
             if event_type == "visionarios_target_before_fill":
                 return (f"🎯 <b>Pendiente cancelada antes de activarse</b>\n\n{common}\n"
                         f"🎯 <b>TP alcanzado</b>: {float(event.get('target') or 0):g}\n"
                         f"💵 <b>Dinero realizado</b>: $0.00 {currency}")
             if event_type == "visionarios_deleted":
                 return f"🗑️ <b>Señal eliminada</b>\n\n{common}\n⚠️ <b>Causa</b>: Eliminado por Experto"
+            if event_type == "visionarios_invalidated":
+                return (f"⛔️ <b>Señal invalidada</b>\n\n{common}\n"
+                        "📋 <b>Detalle</b>: posiciones cerradas y órdenes pendientes canceladas.")
+            if event_type == "visionarios_invalidation_failed":
+                return (f"⚠️ <b>Señal invalidada</b>\n\n{common}\n"
+                        "⚠️ <b>Detalle</b>: MT5 no confirmó todos los cierres o cancelaciones; revisa las órdenes.")
             if event_type == "visionarios_targets":
                 lines = [f"🛠️ <b>Niveles de operación actualizados</b>", "", common]
                 for index, leg in enumerate(legs, 1):
@@ -1117,16 +1251,20 @@ class TelegramControlBot:
             if event_type == "visionarios_be":
                 leg = event.get("leg") or {}
                 protected_sl = leg.get("sl")
-                return (f"🛡️ <b>Protección activada</b>\n\n{common}\n"
-                        f"📋 <b>SL Protegido</b>: {float(protected_sl or 0):g} (+3)")
+                lines = [f"🛡️ <b>Protección activada</b>", "", common,
+                         f"📋 <b>SL Protegido</b>: {float(protected_sl or 0):g} (+3)"]
+                lines.extend(TelegramControlBot._format_visionarios_level_block(event, leg))
+                return "\n".join(lines)
             if event_type == "visionarios_cruise":
                 leg = event.get("leg") or {}
                 gain = TelegramControlBot._visionarios_result_suffix(
                     leg.get("floating_profit_est"), leg.get("floating_pips"), currency,
                 ).strip()
-                return (f"🚢 <b>Crucero activado</b>\n\n{common}\n"
-                        f"📈 <b>Ganancia alcanzada</b>: {gain or '(+100)'}\n"
-                        f"🛡️ <b>Piso del SL</b>: (+45)")
+                lines = [f"🚢 <b>Crucero activado</b>", "", common,
+                         f"📈 <b>Ganancia alcanzada</b>: {gain or '(+100)' }",
+                         "🛡️ <b>Piso del SL</b>: (+90)"]
+                lines.extend(TelegramControlBot._format_visionarios_level_block(event, leg))
+                return "\n".join(lines)
             if event_type == "visionarios_leg_closed":
                 leg = event.get("leg") or {}
                 reason = str(leg.get("exit_reason") or "Cierre")
@@ -1134,12 +1272,21 @@ class TelegramControlBot:
                 pips = float(event.get("pips") or 0)
                 level = int(leg.get("tp_index") or 1)
                 level_suffix = "" if single_target else f" · TP{level}"
+                if reason == "tp":
+                    close_title = "TP alcanzado" if single_target else f"TP{level} alcanzado"
+                elif reason in {"cruise", "cruise_floor"}:
+                    close_title = "TP por Crucero" if single_target else f"TP por Crucero · TP{level}"
+                elif reason == "sl":
+                    close_title = "SL ejecutado" if single_target else f"SL ejecutado · TP{level}"
+                else:
+                    close_title = "Operación cerrada"
                 lines = [
-                    f"📊 <b>{('TP alcanzado' if single_target else f'TP{level} alcanzado') if reason == 'tp' else (('SL ejecutado' if single_target else f'SL ejecutado · TP{level}') if reason == 'sl' else 'Operación cerrada')}</b>",
+                    f"📊 <b>{close_title}</b>",
                     "", common,
                 ]
                 if event.get("closure_cause"):
                     lines.append(f"⚠️ <b>Causa de cierre</b>: {escape(str(event['closure_cause']))}")
+                lines.extend(TelegramControlBot._format_visionarios_level_block(event, leg))
                 result_label = "Dinero Ganado" if profit >= 0 else "Dinero Perdido"
                 result = TelegramControlBot._visionarios_result_suffix(profit, pips, currency).strip()
                 lines.append(f"💵 <b>{result_label}</b>: {result}")
@@ -1151,8 +1298,17 @@ class TelegramControlBot:
                 return (f"✅ <b>Secuencia finalizada · {outcome}</b>\n\n{common}\n"
                         f"📈 <b>Resultado Total</b>: {TelegramControlBot._visionarios_result_suffix(profit, pips, currency).strip()}")
             if event_type == "visionarios_cancelled":
-                leg = event.get("leg") or {}
-                title = "Reentrada pendiente cancelada" if leg.get("stage") == "reentry" else "Entrada pendiente cancelada"
+                cancelled_stages = {
+                    str(leg.get("stage") or "initial")
+                    for leg in event.get("legs") or []
+                    if leg.get("exit_reason") in {"expired_40_pips", "cancelled", "target_before_fill"}
+                }
+                if cancelled_stages >= {"initial", "reentry"}:
+                    title = "Entrada y reentrada pendientes canceladas"
+                elif "reentry" in cancelled_stages:
+                    title = "Reentrada pendiente cancelada"
+                else:
+                    title = "Entrada pendiente cancelada"
                 return f"⌛ <b>{title}</b>\n\n{common}"
             return None
         volume = float(event.get("volume") or 0)
@@ -1430,6 +1586,253 @@ class TelegramControlBot:
         ) or str(events[-1].get("close_summary") or "")
         return merged
 
+    def _live_status_keyboard(self, tracker_id: str) -> dict:
+        return self._keyboard([[
+            ("🔄 Actualizar ahora", f"live:r:{tracker_id}"),
+            (f"⏱ Auto: {self._live_update_interval}s", f"live:f:{tracker_id}"),
+        ]])
+
+    def _live_frequency_keyboard(self, tracker_id: str) -> dict:
+        choices = (1, 2, 3, 5, 10, 30, 60)
+        rows = [[(f"{'✓ ' if value == self._live_update_interval else ''}{value}s",
+                 f"live:s:{value}:{tracker_id}") for value in choices[:4]]]
+        rows.append([(f"{'✓ ' if value == self._live_update_interval else ''}{value}s",
+                      f"live:s:{value}:{tracker_id}") for value in choices[4:]])
+        rows.append([("Volver", f"live:b:{tracker_id}")])
+        return self._keyboard(rows)
+
+    async def _restore_live_keyboard(self, tracker_id: str) -> None:
+        tracker = self._live_trackers.get(tracker_id)
+        if not tracker:
+            return
+        try:
+            await self._api("editMessageReplyMarkup", {
+                "chat_id": tracker["chat_id"],
+                "message_id": tracker["telegram_message_id"],
+                "reply_markup": self._live_status_keyboard(tracker_id),
+            })
+        except RuntimeError as exc:
+            self.on_status(f"No pude actualizar los controles de seguimiento: {exc}")
+
+    @classmethod
+    def _format_live_status(cls, snapshot: dict, title: str) -> str:
+        side = str(snapshot.get("side") or "?").upper()
+        direction = "🟢" if side == "BUY" else "🔴" if side == "SELL" else "⚪"
+        digits = max(0, min(8, int(snapshot.get("digits", 2))))
+        currency = str(snapshot.get("currency") or "USD")
+        status_names = {
+            "initial_open": "Entrada inicial activa",
+            "initial_pending": "Entrada inicial pendiente",
+            "race_pending": "Entrada y reentrada compitiendo",
+            "reentry_wait": "Esperando reentrada",
+            "reentry_pending": "Reentrada pendiente",
+            "reentry_open": "Reentrada activa",
+            "closing": "Cierre en proceso",
+        }
+        lines = [
+            title,
+            "",
+            f"📡 <b>Grupo</b>: {escape(str(snapshot.get('group_name') or '—'))}",
+            f"{direction} <b>Operación</b>: {escape(side)} · {escape(str(snapshot.get('symbol') or '—'))}",
+            f"📌 <b>Estado</b>: {escape(status_names.get(str(snapshot.get('status')), str(snapshot.get('status') or 'Activa')))}",
+            f"💹 <b>Precio del mercado</b>: {float(snapshot.get('market_price') or 0):.{digits}f}",
+        ]
+        legs = snapshot.get("legs") or []
+        multi = int(snapshot.get("target_count") or len(legs)) > 1
+        for index, leg in enumerate(legs, 1):
+            stage = "Reentrada" if leg.get("stage") == "reentry" else "Entrada"
+            level = f" · TP{int(leg.get('tp_index') or index)}" if multi else ""
+            state_label = {"pending": "Pendiente", "waiting": "Esperando", "open": "Abierta"}.get(
+                str(leg.get("state")), "Activa",
+            )
+            entry = float(leg.get("entry") or 0)
+            lines.append(f"\n<b>{escape(stage + level)} · {state_label}</b>")
+            lines.append(f"📍 <b>Entrada</b>: {entry:.{digits}f}")
+            target = leg.get("tp")
+            if target is None:
+                lines.append("├ 🎯 <b>TP</b>: Pendiente")
+            else:
+                target = float(target)
+                target_pips = ((target-entry) if side == "BUY" else (entry-target)) * 10
+                suffix = cls._visionarios_result_suffix(leg.get("tp_profit"), target_pips, currency)
+                label = "TP" if not multi else f"TP{int(leg.get('tp_index') or index)}"
+                if not leg.get("tp_active", True):
+                    label += " señal"
+                lines.append(f"├ 🎯 <b>{label}</b>: {target:.{digits}f}{suffix}")
+                if not leg.get("tp_active", True):
+                    lines[-1] += " <i>(retirado de MT5)</i>"
+            stop = leg.get("sl")
+            if stop is None:
+                lines.append("├ ❌ <b>SL</b>: Pendiente")
+            else:
+                stop = float(stop)
+                stop_pips = ((stop-entry) if side == "BUY" else (entry-stop)) * 10
+                suffix = cls._visionarios_result_suffix(leg.get("sl_profit"), stop_pips, currency)
+                lines.append(f"├ ❌ <b>SL</b>: {stop:.{digits}f}{suffix}")
+            be = leg.get("be")
+            if be is not None:
+                be = float(be)
+                be_pips = ((be-entry) if side == "BUY" else (entry-be)) * 10
+                suffix = cls._visionarios_result_suffix(leg.get("be_profit"), be_pips, currency)
+                label = "BE" if leg.get("be_published") else "BE gestión"
+                lines.append(f"└ 🔒 <b>{label}</b>: {be:.{digits}f}{suffix}")
+            if leg.get("state") == "open":
+                pips = float(leg.get("pips") or 0)
+                money = cls._format_money(float(leg.get("profit") or 0), currency, signed=True)
+                lines.append(f"📈 <b>En vivo</b>: {money} ({pips:+.0f} pips)")
+            elif leg.get("state") == "pending":
+                lines.append(f"⌛ <b>Distancia a entrada</b>: {float(leg.get('distance_pips') or 0):+.0f} pips")
+        return "\n".join(lines)[:4000]
+
+    async def _live_snapshot_map(self) -> dict[tuple[int, int], dict] | None:
+        result = await self._dispatch("live_trade_status")
+        if not result.get("ok"):
+            return None
+        return {
+            (int(item.get("chat_id", 0)), int(item.get("message_id", 0))): item
+            for item in result.get("signals", [])
+        }
+
+    async def _refresh_live_tracker(self, tracker_id: str, *, force: bool = False,
+                                    snapshots: dict | None = None) -> None:
+        tracker = self._live_trackers.get(tracker_id)
+        if not tracker:
+            return
+        if snapshots is None:
+            snapshots = await self._live_snapshot_map()
+        if snapshots is None:
+            return
+        snapshot = snapshots.get(tracker["signal_key"])
+        payload = {
+            "chat_id": tracker["chat_id"],
+            "message_id": tracker["telegram_message_id"],
+        }
+        if snapshot is None:
+            try:
+                await self._api("deleteMessage", payload)
+            except RuntimeError as exc:
+                self.on_status(f"No pude borrar una tarjeta de seguimiento terminada: {exc}")
+            self._live_trackers.pop(tracker_id, None)
+            try:
+                self._save_live_trackers()
+            except OSError as exc:
+                self.on_status(f"No pude guardar la eliminación de la tarjeta de seguimiento: {exc}")
+            return
+        text = self._format_live_status(snapshot, tracker["title"])
+        if text == tracker.get("last_text"):
+            return
+        payload.update({
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": self._live_status_keyboard(tracker_id),
+        })
+        try:
+            await self._api("editMessageText", payload)
+            tracker["last_text"] = text
+        except RuntimeError as exc:
+            self.on_status(f"No pude refrescar una tarjeta de seguimiento: {exc}")
+
+    async def _live_update_loop(self) -> None:
+        while self.running:
+            await asyncio.sleep(self._live_update_interval)
+            if not self._live_trackers:
+                continue
+            snapshots = await self._live_snapshot_map()
+            if snapshots is None:
+                continue
+            for tracker_id in list(self._live_trackers):
+                await self._refresh_live_tracker(tracker_id, snapshots=snapshots)
+                await asyncio.sleep(0.12)
+
+    async def _send_live_status_event(self, event: dict, fallback_text: str) -> None:
+        signal_key = (int(event.get("chat_id", 0)), int(event.get("message_id", 0)))
+        snapshots = await self._live_snapshot_map()
+        if snapshots is None:
+            await self._send_message(self.authorized_user_id, fallback_text, parse_mode="HTML")
+            return
+        snapshot = snapshots.get(signal_key)
+        if snapshot is None:
+            await self._refresh_signal_live_trackers(signal_key, snapshots=snapshots)
+            await self._send_message(self.authorized_user_id, fallback_text, parse_mode="HTML")
+            return
+
+        event_type = str(event.get("type"))
+        leg = event.get("leg") or {}
+        is_reentry = (
+            event_type == "visionarios_reentry_opened"
+            or event.get("activation_role") == "reentry"
+            or leg.get("stage") == "reentry"
+        )
+        title = ("🔄 Reentrada iniciada · Seguimiento en vivo" if is_reentry
+                 else "🚀 Operación iniciada · Seguimiento en vivo")
+
+        # Keep one live card per signal. When the safety reentry starts, its
+        # card replaces the initial-entry card that just ended.
+        for old_id, old_tracker in list(self._live_trackers.items()):
+            if old_tracker.get("signal_key") == signal_key:
+                await self._delete_live_tracker(old_id)
+        tracker_id = uuid.uuid4().hex[:10]
+        text = self._format_live_status(snapshot, title)
+        message = await self._send_message(
+            self.authorized_user_id, text, self._live_status_keyboard(tracker_id),
+            parse_mode="HTML",
+        )
+        if message and message.get("message_id"):
+            self._live_trackers[tracker_id] = {
+                "chat_id": self.authorized_user_id,
+                "telegram_message_id": int(message["message_id"]),
+                "signal_key": signal_key,
+                "title": title,
+                "last_text": text,
+            }
+            try:
+                self._save_live_trackers()
+            except OSError as exc:
+                self.on_status(f"No pude guardar la tarjeta de seguimiento: {exc}")
+
+    async def _delete_live_tracker(self, tracker_id: str) -> None:
+        tracker = self._live_trackers.pop(tracker_id, None)
+        if not tracker:
+            return
+        try:
+            await self._api("deleteMessage", {
+                "chat_id": tracker["chat_id"],
+                "message_id": tracker["telegram_message_id"],
+            })
+        except RuntimeError as exc:
+            self.on_status(f"No pude borrar una tarjeta de seguimiento anterior: {exc}")
+        try:
+            self._save_live_trackers()
+        except OSError as exc:
+            self.on_status(f"No pude guardar la eliminación de la tarjeta de seguimiento: {exc}")
+
+    async def _refresh_signal_live_trackers(self, signal_key: tuple[int, int],
+                                            *, snapshots: dict | None = None) -> None:
+        if not any(item.get("signal_key") == signal_key for item in self._live_trackers.values()):
+            return
+        if snapshots is None:
+            snapshots = await self._live_snapshot_map()
+        if snapshots is None:
+            return
+        for tracker_id, tracker in list(self._live_trackers.items()):
+            if tracker.get("signal_key") == signal_key:
+                await self._refresh_live_tracker(tracker_id, snapshots=snapshots)
+
+    @staticmethod
+    def _starts_live_tracker(event: dict) -> bool:
+        if event.get("strategy") != "visionarios":
+            return False
+        event_type = str(event.get("type") or "")
+        if event_type == "visionarios_opened":
+            # An out-of-range signal is only scheduled here; start its live
+            # card when MT5 actually opens the position.
+            return any(not leg.get("pending") for leg in event.get("legs") or [])
+        if event_type == "visionarios_reentry_opened":
+            return True
+        if event_type == "visionarios_pending_filled":
+            return True
+        return False
+
     async def _send_trade_event(self, event: dict) -> None:
         events = [event]
         stop_kinds = [str(kind).upper() for kind in event.get("stop_kinds", [])]
@@ -1453,9 +1856,16 @@ class TelegramControlBot:
                 for item in events:
                     text = self.format_trade_notification(item)
                     if text:
-                        await self._send_message(
-                            self.authorized_user_id, text, parse_mode="HTML",
-                        )
+                        if self._starts_live_tracker(item):
+                            await self._send_live_status_event(item, text)
+                        else:
+                            if item.get("strategy") == "visionarios":
+                                signal_key = (int(item.get("chat_id", 0)),
+                                              int(item.get("message_id", 0)))
+                                await self._refresh_signal_live_trackers(signal_key)
+                            await self._send_message(
+                                self.authorized_user_id, text, parse_mode="HTML",
+                            )
         except RuntimeError as exc:
             self.on_status(f"No se pudo enviar una notificación de trading: {exc}")
 
@@ -1496,4 +1906,3 @@ class TelegramControlBot:
         if text:
             payload["text"] = text
         await self._api("answerCallbackQuery", payload)
-

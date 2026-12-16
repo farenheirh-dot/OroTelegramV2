@@ -1,5 +1,74 @@
 # Historial de versiones
 
+## 1.48 - 2026-12-16
+
+- Clasificar como cierre por Crucero las salidas por SL de MT5 cuando el trailing ya estaba activo
+- Reflejar el Crucero en el mensaje individual de cierre y priorizarlo en el resultado final de la secuencia
+
+## 1.47 - 2026-12-16
+
+- Corregir el manejo de mensajes editados para que cada grupo use su propio procesador y evitar `NameError: process_message is not defined`
+
+## 1.46 - 2026-12-16
+
+- Mantener activa la pendiente de reentrada mientras la entrada inicial siga pendiente o abierta; cancelarla si la inicial termina sin cerrar por SL
+- Aplicar el vencimiento de 40 pips a la reentrada solo después de que las órdenes iniciales cierren efectivamente por SL
+- Limitar las tarjetas de seguimiento a las operaciones iniciadas y reentradas iniciadas; reflejar cambios de niveles en la tarjeta activa y borrarla al terminar
+- Enviar los demás avisos sin tarjeta ni controles de seguimiento
+
+## 1.45 - 2026-12-15
+
+- Añadir tarjetas de seguimiento de operaciones en Telegram, editadas automáticamente con cotización, niveles, dinero y pips en vivo
+- Añadir botones para refrescar al instante y configurar la frecuencia automática (3 segundos por defecto, ajustable de 1 a 60)
+- Mantener las tarjetas mientras la señal tenga órdenes activas o pendientes; los avisos de TP, SL, BE y Crucero no llevan botones
+
+## 1.44 - 2026-12-15
+
+- Mostrar entrada, TP, SL y BE con sus pips y estimación monetaria en inicio, reentrada, protección, Crucero y cierres por TP/SL
+- Conservar el TP de la señal en los avisos aunque se haya retirado de MT5 al activarse la protección
+
+## 1.43 - 2026-12-15
+
+- Interpretar «invalida» e «invalidada», con o sin tilde, como invalidación de la señal: cerrar posiciones y cancelar órdenes pendientes; avisar el resultado en Telegram
+- Mostrar una sola cotización relevante en los avisos, bajo «Precio del mercado», sin indicar Bid o Ask
+
+## 1.42 - 2026-12-15
+
+- Incluir en todas las notificaciones de operación el precio Bid/Ask capturado de MT5 en el momento del evento
+
+## 1.41 - 2026-12-15
+
+- Retirar cualquier TP vigente cuando la operación llegue a +45 pips y proteger +3, para dejarla abierta hasta la gestión del Crucero
+
+## 1.40 - 2026-12-15
+
+- Al alcanzar +100 pips, iniciar el Crucero con SL en +90 pips y trailing dinámico ATR M5, sin retroceder por debajo de ese piso
+- Retirar en +45 pips el TP que esté a +100 o más para que MT5 no cierre la operación antes del inicio del Crucero
+- Actualizar el aviso de Crucero para mostrar el piso de +90 pips
+
+## 1.39 - 2026-12-15
+
+- Añadir un interruptor opcional para guardar una captura de todos los monitores cuando llegue o se edite un mensaje de un grupo seleccionado
+- Guardar las imágenes PNG junto a los medios y stickers de OroTelegramV2, con fecha, hora y referencia al mensaje
+- Mantener la función desactivada por defecto y recordar su estado entre reinicios
+
+## 1.38 - 2026-12-15
+
+- Normalizar espacios repetidos al detectar «Coloquen BE» y «Coloquen Breakeven», sin distinguir mayúsculas y minúsculas
+
+## 1.37 - 2026-12-15
+
+- Reconocer mensajes manuales «Coloquen BE», «Coloquen Breakeven» y cualquier mensaje que contenga la palabra «break»
+- Si el mensaje responde a una señal ejecutada, mover a breakeven solo sus posiciones abiertas; si no responde, actuar solo sobre la señal ejecutada más reciente del mismo grupo
+- Llevar el SL de cada posición a su propio precio de entrada, sin modificar pendientes ni aflojar una protección existente
+
+## 1.36 - 2026-12-15
+
+- Mantener bajo supervisión la entrada inicial cuando la pendiente de reentrada vence por el límite de 40 pips
+- Mantener la reentrada bajo supervisión si vence la pendiente de entrada inicial durante la carrera
+- Reconciliar sesiones terminales con el historial de MT5 para recuperar cierres no registrados y emitir el resultado correcto
+- Calcular el resultado final solo con órdenes que realmente llegaron a ejecutarse
+
 ## 1.35 - 2026-12-14
 
 - Reorganizar avisos de operación para separar TP y SL con precio, dinero estimado y pips entre paréntesis
@@ -160,4 +229,3 @@
 
 - Snapshot del proyecto local previo a activar el sistema de versiones.
 - Se conserva como punto de recuperación del estado anterior.
-

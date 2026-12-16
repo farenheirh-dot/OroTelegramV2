@@ -32,10 +32,10 @@ except ImportError:  # Provide a helpful screen when setup has not been run.
     SessionPasswordNeededError = Exception
 
 try:
-    from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageStat, ImageTk
+    from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageGrab, ImageOps, ImageStat, ImageTk
     import pytesseract
 except ImportError:
-    Image = ImageChops = ImageDraw = ImageEnhance = ImageFilter = ImageOps = ImageStat = ImageTk = pytesseract = None
+    Image = ImageChops = ImageDraw = ImageEnhance = ImageFilter = ImageGrab = ImageOps = ImageStat = ImageTk = pytesseract = None
 
 try:
     import qrcode
@@ -101,6 +101,21 @@ RULE_ACTION_LABELS = {
     "TP2": "TP2",
     "TP3": "TP3",
 }
+
+
+def _is_manual_breakeven_text(text):
+    normalized = unicodedata.normalize("NFKC", str(text or "")).upper()
+    normalized = re.sub(r"\s+", " ", normalized)
+    return bool(re.search(
+        r"\bCOLOQUEN\s+(?:BE|BREAKEVEN)\b|\bBREAK\b",
+        normalized,
+    ))
+
+
+def _is_invalidation_text(text):
+    normalized = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", str(text or "")))
+    normalized = "".join(char for char in normalized if not unicodedata.combining(char)).casefold()
+    return bool(re.search(r"\b(?:invalida|invalidada)\b", normalized))
 
 RULE_ACTIONS_BY_LABEL = {
     label: action for action, label in RULE_ACTION_LABELS.items()
@@ -613,6 +628,8 @@ class TelegramMonitor:
         self.root.minsize(900, 600)
         self.root.configure(bg="#10151b")
         self.theme_mode = self._load_theme_mode()
+        self.screen_capture_enabled = self._load_screen_capture_preference()
+        self.screen_capture_var = tk.BooleanVar(value=self.screen_capture_enabled)
         self._theme_roles = {}
         self._themed_windows = set()
         self.events: queue.Queue = queue.Queue()
@@ -911,6 +928,14 @@ class TelegramMonitor:
             state="normal" if self.trade_executor else "disabled",
         )
         self.scheduled_signals_button.pack(side="left", padx=(8, 0))
+        self.screen_capture_toggle = tk.Checkbutton(
+            mode_controls, text="CAPTURAR ESCRITORIO AL LLEGAR MENSAJES",
+            variable=self.screen_capture_var, command=self._toggle_screen_capture,
+            bg="#18212a", fg="#d1dbe5", activebackground="#18212a",
+            activeforeground="white", selectcolor="#111820",
+            font=("Segoe UI", 7), cursor="hand2", relief="flat",
+        )
+        self.screen_capture_toggle.pack(side="left", padx=(10, 2))
         tk.Frame(controls_card, bg="#303943", height=1).pack(fill="x", pady=(0, 5))
         remote_controls = tk.Frame(controls_card, bg="#18212a")
         remote_controls.pack(fill="x")
@@ -1158,6 +1183,58 @@ class TelegramMonitor:
         except (OSError, ValueError, TypeError, AttributeError):
             return "dark"
 
+    @staticmethod
+    def _load_screen_capture_preference() -> bool:
+        try:
+            saved = json.loads(UI_PREFERENCES_FILE.read_text(encoding="utf-8"))
+            return bool(saved.get("capture_desktop_on_message", False))
+        except (OSError, ValueError, TypeError, AttributeError):
+            return False
+
+    def _save_ui_preferences(self) -> None:
+        try:
+            saved = json.loads(UI_PREFERENCES_FILE.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                saved = {}
+        except (OSError, ValueError, TypeError):
+            saved = {}
+        saved["theme"] = self.theme_mode
+        saved["capture_desktop_on_message"] = bool(self.screen_capture_var.get())
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        UI_PREFERENCES_FILE.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+
+    def _toggle_screen_capture(self) -> None:
+        self.screen_capture_enabled = bool(self.screen_capture_var.get())
+        try:
+            self._save_ui_preferences()
+        except OSError as exc:
+            self.events.put(("trade_status", f"No pude guardar la preferencia de capturas: {exc}"))
+
+    @staticmethod
+    def _capture_desktop(chat_id: int, message_id: int, is_edit: bool = False) -> str:
+        if ImageGrab is None:
+            raise RuntimeError("Pillow ImageGrab no está disponible; instala/actualiza Pillow.")
+        MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        now = datetime.now()
+        stamp = now.strftime("%Y-%m-%d_%H-%M-%S")
+        millis = now.microsecond // 1000
+        suffix = "_edit" if is_edit else ""
+        target = MEDIA_DIR / f"{stamp}_{millis:03d}_{int(chat_id)}_{int(message_id)}{suffix}.png"
+        ImageGrab.grab(all_screens=True).save(target, format="PNG")
+        return str(target)
+
+    def _schedule_screen_capture(self, chat_id: int, message_id: int, is_edit: bool = False) -> None:
+        if not self.screen_capture_enabled:
+            return
+
+        async def capture():
+            try:
+                await asyncio.to_thread(self._capture_desktop, chat_id, message_id, is_edit)
+            except Exception as exc:
+                self.events.put(("trade_status", f"No se pudo guardar la captura del escritorio: {exc}"))
+
+        asyncio.create_task(capture())
+
     def _theme_colors(self) -> dict[str, str]:
         if self.theme_mode == "light":
             return {
@@ -1241,7 +1318,7 @@ class TelegramMonitor:
             "warning": "amber", "border": "border", "tree": "panel",
         }.get(role, "panel")
         options = {"bg": colors[background_key], "highlightbackground": colors["border"]}
-        if widget_class in {"Entry", "Text", "Listbox", "Label", "Button", "Treeview", "Toplevel", "Tk"}:
+        if widget_class in {"Entry", "Text", "Listbox", "Label", "Button", "Checkbutton", "Treeview", "Toplevel", "Tk"}:
             options["fg"] = colors["text"]
         if role == "green" or role == "red":
             options["fg"] = "#FFFFFF"
@@ -1269,7 +1346,7 @@ class TelegramMonitor:
                 widget, selectbackground=colors["selected"],
                 selectforeground=colors["selection_text"],
             )
-        if widget_class == "Button":
+        if widget_class in {"Button", "Checkbutton"}:
             self._safe_widget_configure(
                 widget, activebackground=colors[background_key],
                 activeforeground=options.get("fg", colors["text"]),
@@ -1344,7 +1421,10 @@ class TelegramMonitor:
         try:
             APP_DIR.mkdir(parents=True, exist_ok=True)
             UI_PREFERENCES_FILE.write_text(
-                json.dumps({"theme": self.theme_mode}, ensure_ascii=False),
+                json.dumps({
+                    "theme": self.theme_mode,
+                    "capture_desktop_on_message": bool(self.screen_capture_var.get()),
+                }, ensure_ascii=False),
                 encoding="utf-8",
             )
         except OSError:
@@ -1561,6 +1641,10 @@ class TelegramMonitor:
         if action == "trade_details":
             return {"text": self.visionarios_manager.active_summary()
                     if self.visionarios_manager else "Gestor Visionarios no disponible."}
+        if action == "live_trade_status":
+            if not self.visionarios_manager:
+                return {"ok": False, "text": "Gestor de señales no disponible.", "signals": []}
+            return {"ok": True, "signals": self.visionarios_manager.live_status()}
         if action == "scheduled_signals":
             signals = self.visionarios_manager.pending_rows() if self.visionarios_manager else []
             return {"ok": True, "signals": signals, "text": f"Señales programadas: {len(signals)}."}
@@ -2049,6 +2133,9 @@ class TelegramMonitor:
             async def process_message(event, is_edit=False):
                 msg = event.message
                 text = msg.message or ""
+                self._schedule_screen_capture(
+                    int(event.chat_id or target_id), int(msg.id), is_edit,
+                )
                 document = getattr(msg, "document", None)
                 if not text.strip() and _is_tgs_sticker(document):
                     return
@@ -2195,6 +2282,24 @@ class TelegramMonitor:
                     ))
                 reply_object = getattr(msg, "reply_to", None)
                 reply_to_message_id = getattr(reply_object, "reply_to_msg_id", None)
+                if (visionarios_mode and operation_mode != "read_only"
+                        and self.visionarios_manager and _is_invalidation_text(text)):
+                    invalidation_result = await asyncio.to_thread(
+                        self.visionarios_manager.invalidate_text,
+                        chat_id, chat_name, text, reply_to=reply_to_message_id,
+                    )
+                    if invalidation_result:
+                        self.events.put(("trade_status", invalidation_result))
+                    return
+                if (visionarios_mode and operation_mode != "read_only"
+                        and self.visionarios_manager and _is_manual_breakeven_text(text)):
+                    be_result = await asyncio.to_thread(
+                        self.visionarios_manager.manual_breakeven,
+                        chat_id, chat_name, reply_to=reply_to_message_id,
+                    )
+                    if be_result:
+                        self.events.put(("trade_status", be_result))
+                    return
                 if is_edit and visionarios_mode and not vision_signal and self.visionarios_manager:
                     edited_direction = (
                         "BUY" if re.search(r"\b(?:BUY|COMPRA|COMPRAR)\b", text, re.I)
@@ -2293,15 +2398,16 @@ class TelegramMonitor:
                 async with self.telegram_update_lock:
                     await process_message(event)
 
-            return on_message
+            return on_message, process_message
 
         for dialog in self.selected_dialogs:
             target_id = int(dialog.id)
-            handler = make_message_handler(dialog)
+            handler, process_dialog_message = make_message_handler(dialog)
             self.message_handlers[target_id] = handler
             self.client.add_event_handler(handler, events.NewMessage(chats=target_id))
 
-            async def on_message_edited(event, expected_chat_id=target_id):
+            async def on_message_edited(event, expected_chat_id=target_id,
+                                        process_message=process_dialog_message):
                 async with self.telegram_update_lock:
                     try:
                         edited_chat_id = int(event.chat_id or expected_chat_id)
@@ -2312,7 +2418,9 @@ class TelegramMonitor:
                         uses_visionarios_strategy(next((d.name for d in self.selected_dialogs
                                                         if int(d.id) == edited_chat_id), ""))
                         and self.visionarios_manager
-                        and self.visionarios_manager.has_message(edited_chat_id, edited_id)
+                        and (self.visionarios_manager.has_message(edited_chat_id, edited_id)
+                             or _is_manual_breakeven_text(event.message.message or "")
+                             or _is_invalidation_text(event.message.message or ""))
                     )
                     if visionarios_edit:
                         await process_message(event, is_edit=True)
@@ -3811,4 +3919,3 @@ class TelegramMonitor:
 
 if __name__ == "__main__":
     TelegramMonitor().root.mainloop()
-
