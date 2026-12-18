@@ -18,6 +18,8 @@ import time
 import unicodedata
 from datetime import datetime
 
+from diagnostics import log_event
+
 try:
     import MetaTrader5 as mt5
 except ImportError:
@@ -134,7 +136,10 @@ def price_delta_for_pips(pips: float) -> float:
     return float(pips) / PIPS_PER_PRICE_UNIT
 
 
-def entry_action(direction: str, signal_entry: float, quote: float) -> dict:
+def entry_action(
+    direction: str, signal_entry: float, quote: float,
+    minimum_improvement: float | None = None,
+) -> dict:
     """Return the decided entry action without placing any MT5 order."""
     side = str(direction).upper()
     quote = float(quote)
@@ -148,9 +153,13 @@ def entry_action(direction: str, signal_entry: float, quote: float) -> dict:
     if pips <= 9:
         return {"kind": "market", "reason": "dentro_de_9_pips", "pips": pips}
     if pips <= 15:
-        improvement = price_delta_for_pips(1)
+        improvement = max(price_delta_for_pips(1), float(minimum_improvement or 0))
         limit_price = float(quote) - improvement if side == "BUY" else float(quote) + improvement
-        return {"kind": "limit", "price": limit_price, "reason": "entre_7_y_15_pips", "pips": pips}
+        return {
+            "kind": "limit", "price": limit_price,
+            "reason": "entre_7_y_15_pips", "pips": pips,
+            "market_relative": True, "improvement_distance": improvement,
+        }
     return {"kind": "limit", "price": float(signal_entry), "reason": "mas_de_15_pips", "pips": pips}
 
 
@@ -261,6 +270,17 @@ class VisionariosTradeManager:
             return mt5.ORDER_TYPE_BUY_LIMIT if price <= market else mt5.ORDER_TYPE_BUY_STOP
         return mt5.ORDER_TYPE_SELL_LIMIT if price >= market else mt5.ORDER_TYPE_SELL_STOP
 
+    @staticmethod
+    def _minimum_entry_improvement(info):
+        """Broker stop distance plus one tradable tick, expressed as price distance."""
+        point = float(info.point or 0.01)
+        tick_size = float(getattr(info, "trade_tick_size", 0) or point)
+        stop_distance = float(getattr(info, "trade_stops_level", 0) or 0) * point
+        requested = price_delta_for_pips(1)
+        required = max(requested, stop_distance + tick_size)
+        ticks = math.ceil(required / tick_size - 1e-10)
+        return ticks * tick_size
+
     def _volume_check(self, volume, info):
         step = float(info.volume_step or .01)
         if volume < float(info.volume_min or .01) or volume > float(info.volume_max or 0):
@@ -268,7 +288,8 @@ class VisionariosTradeManager:
         if abs(round(volume / step) * step - volume) > 1e-8:
             raise RuntimeError("El lote no coincide con el paso permitido por MT5.")
 
-    def _send_entry(self, session, leg, symbol, volume, pending_price=None):
+    def _send_entry(self, session, leg, symbol, volume, pending_price=None,
+                    market_relative_pending=False):
         account, info = self._demo(symbol, session.get("account_login"), session.get("account_server"))
         self._volume_check(volume, info)
         side = session["side"]
@@ -277,6 +298,27 @@ class VisionariosTradeManager:
             raise RuntimeError("Sin cotización actual.")
         ask_bid = (float(tick.bid), float(tick.ask))
         is_buy = side == "BUY"
+        if pending_price is not None and market_relative_pending:
+            improvement = self._minimum_entry_improvement(info)
+            market_price = ask_bid[1] if is_buy else ask_bid[0]
+            raw_price = market_price - improvement if is_buy else market_price + improvement
+            tick_size = float(getattr(info, "trade_tick_size", 0) or info.point or 0.01)
+            tick_count = (math.floor(raw_price / tick_size + 1e-10) if is_buy
+                          else math.ceil(raw_price / tick_size - 1e-10))
+            safe_price = round(tick_count * tick_size, int(info.digits))
+            # Keep the initially chosen limit fixed when the market moves away;
+            # only push it farther away if a fresh quote makes it too close.
+            pending_price = (min(float(pending_price), safe_price) if is_buy
+                             else max(float(pending_price), safe_price))
+            decision_key = ("reentry_decision" if str(leg.get("stage", "initial")) == "reentry"
+                            else "initial_decision")
+            decision = session.get(decision_key)
+            if isinstance(decision, dict):
+                decision["price"] = pending_price
+                decision["improvement_distance"] = improvement
+                decision["broker_min_distance"] = float(info.trade_stops_level or 0) * float(info.point or 0)
+            if str(leg.get("stage", "initial")) == "initial":
+                session["pending_ref"] = pending_price
         tag = hashlib.blake2s(
             f"{session['chat_id']}:{session['message_id']}:{leg.get('stage', 'initial')}:{leg['tp_index']}".encode(),
             digest_size=4,
@@ -308,6 +350,16 @@ class VisionariosTradeManager:
         if leg.get("tp") is not None:
             request["tp"] = round(float(leg["tp"]), int(info.digits))
         result = mt5.order_send(request)
+        log_event(
+            "mt5_entry_request", chat_id=session.get("chat_id"),
+            signal_message_id=session.get("message_id"), group=session.get("group"),
+            side=side, stage=leg.get("stage", "initial"), symbol=symbol,
+            pending_price=pending_price, request=request,
+            retcode=getattr(result, "retcode", None),
+            comment=getattr(result, "comment", None),
+            order=getattr(result, "order", None), deal=getattr(result, "deal", None),
+            last_error=mt5.last_error() if result is None else None,
+        )
         if result is None or result.retcode not in {mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED}:
             raise RuntimeError(f"MT5 rechazó la orden: {mt5.last_error() if result is None else result.comment}")
         ticket = int(getattr(result, "order", 0) or getattr(result, "deal", 0) or 0)
@@ -326,7 +378,9 @@ class VisionariosTradeManager:
         leg.update({"ticket": ticket, "pending": pending_price is not None,
                     "pending_price": pending_price, "volume": volume,
                     "symbol": symbol, "account_login": int(account.login),
-                    "account_server": str(account.server),
+                    "account_server": str(account.server), "chat_id": int(session["chat_id"]),
+                    "group": str(session["group"]),
+                    "signal_message_id": int(session["message_id"]),
                     "opened_at": time.time(), "best": None, "be_done": False,
                     "cruise": False, "exit_reason": None})
         if position is not None:
@@ -438,6 +492,9 @@ class VisionariosTradeManager:
     def submit(self, chat_id, group_name, message_id, signal, symbol, volume, *, reply_to=None):
         if not uses_visionarios_strategy(group_name):
             return None
+        log_event("signal_submit", chat_id=int(chat_id), group=group_name,
+                  message_id=int(message_id), reply_to=reply_to, signal=signal,
+                  symbol=symbol, volume=volume)
         with self.lock:
             if not signal:
                 return "VISIONARIOS · aviso preliminar/incompleto ignorado hasta tener entrada y SL."
@@ -461,6 +518,15 @@ class VisionariosTradeManager:
                 existing = self.sessions[key]
                 existing["delete_pending_at"] = None
                 if message_id == existing.get("message_id"):
+                    log_event(
+                        "signal_levels_update_attempt", trigger_message_id=int(message_id),
+                        signal_message_id=int(existing.get("message_id", -1)),
+                        chat_id=int(chat_id), group=group_name, trigger="same_message_update",
+                        old_levels={"entry": existing.get("entry"), "sl": existing.get("entry_sl"),
+                                    "reentry": existing.get("reentry"), "reentry_sl": existing.get("reentry_sl"),
+                                    "tp": existing.get("targets")},
+                        new_levels=signal,
+                    )
                     existing["entry_sl"] = float(signal["entry_sl"])
                     existing["entry_be_published"] = signal.get("entry_be_published")
                     existing["reentry"] = signal.get("reentry")
@@ -491,6 +557,10 @@ class VisionariosTradeManager:
                             ):
                                 updates_ok = False
                     if not updates_ok:
+                        log_event("signal_levels_update_result", chat_id=int(chat_id),
+                                  trigger_message_id=int(message_id),
+                                  signal_message_id=int(existing.get("message_id", -1)),
+                                  success=False, fallback="close_then_reevaluate")
                         if self._close_session(existing, "Niveles actualizados"):
                             self.sessions.pop(key, None)
                             self._save()
@@ -499,6 +569,10 @@ class VisionariosTradeManager:
                         self._save()
                         return "VISIONARIOS · MT5 rechazó los niveles editados y no confirmó el cierre; revisa las órdenes."
                     self._save()
+                    log_event("signal_levels_update_result", chat_id=int(chat_id),
+                              trigger_message_id=int(message_id),
+                              signal_message_id=int(existing.get("message_id", -1)),
+                              success=True)
                     return "VISIONARIOS · edición aplicada a la secuencia existente."
                 else:
                     related = (reply_to is not None and int(reply_to) == int(existing.get("message_id", -1)))
@@ -512,6 +586,17 @@ class VisionariosTradeManager:
                         or (bool(incoming_targets) and incoming_targets != current_targets)
                     )
                     if related or not existing.get("targets") or levels_changed:
+                        log_event(
+                            "signal_levels_update_attempt", trigger_message_id=int(message_id),
+                            signal_message_id=int(existing.get("message_id", -1)),
+                            chat_id=int(chat_id), group=group_name, reply_to=reply_to,
+                            trigger="related_or_same_entry_message", related=related,
+                            levels_changed=levels_changed,
+                            old_levels={"entry": existing.get("entry"), "sl": existing.get("entry_sl"),
+                                        "reentry": existing.get("reentry"), "reentry_sl": existing.get("reentry_sl"),
+                                        "tp": existing.get("targets")},
+                            new_levels=signal,
+                        )
                         existing["entry_sl"] = float(signal["entry_sl"])
                         existing["entry_be_published"] = signal.get("entry_be_published")
                         existing["reentry"] = signal.get("reentry")
@@ -538,11 +623,19 @@ class VisionariosTradeManager:
                                   and mt5.positions_get(ticket=int(leg.get("ticket", 0) or 0))):
                                 updates_ok = self._modify_leg(leg, existing, sl=desired_sl) and updates_ok
                         if not updates_ok:
+                            log_event("signal_levels_update_result", chat_id=int(chat_id),
+                                      trigger_message_id=int(message_id),
+                                      signal_message_id=int(existing.get("message_id", -1)),
+                                      success=False, fallback="close_then_reevaluate")
                             if self._close_session(existing, "Niveles actualizados"):
                                 return self.submit(chat_id, group_name, message_id, signal, symbol, volume, reply_to=reply_to)
                             self._save()
                             return "VISIONARIOS · MT5 rechazó niveles actualizados y no confirmó el cierre; revisa las órdenes."
                         self._save()
+                        log_event("signal_levels_update_result", chat_id=int(chat_id),
+                                  trigger_message_id=int(message_id),
+                                  signal_message_id=int(existing.get("message_id", -1)),
+                                  success=True)
                         self._emit("visionarios_targets", existing)
                         return "VISIONARIOS · niveles actualizados en la secuencia activa; no dupliqué la entrada."
                     return "VISIONARIOS · señal duplicada ignorada."
@@ -555,10 +648,20 @@ class VisionariosTradeManager:
             if tick is None:
                 raise RuntimeError("No hay cotización de MT5.")
             quote = float(tick.ask if side == "BUY" else tick.bid)
-            decision = entry_action(side, entry, quote)
+            minimum_improvement = self._minimum_entry_improvement(info)
+            decision = entry_action(side, entry, quote, minimum_improvement)
             has_reentry = signal.get("reentry") is not None and signal.get("reentry_sl") is not None
-            reentry_decision = (entry_action(side, float(signal["reentry"]), quote)
+            reentry_decision = (entry_action(
+                side, float(signal["reentry"]), quote, minimum_improvement,
+            )
                                 if has_reentry else None)
+            log_event(
+                "signal_entry_decision", chat_id=int(chat_id), group=group_name,
+                message_id=int(message_id), reply_to=reply_to, side=side,
+                symbol=symbol, signal_entry=entry, quote=quote,
+                bid=float(tick.bid), ask=float(tick.ask), initial=decision,
+                reentry_signal_entry=signal.get("reentry"), reentry=reentry_decision,
+            )
             if decision["kind"] == "market":
                 winner = "initial"
             elif reentry_decision and reentry_decision["kind"] == "market":
@@ -601,19 +704,22 @@ class VisionariosTradeManager:
                 if winner == "reentry":
                     for leg in reentry_legs:
                         self._send_entry(session, leg, symbol, float(volume),
-                                         reentry_decision.get("price") if reentry_decision["kind"] == "limit" else None)
+                                         reentry_decision.get("price") if reentry_decision["kind"] == "limit" else None,
+                                         market_relative_pending=bool(reentry_decision.get("market_relative")))
                         session["reentry_orders"].append(leg)
                         self._save()
                 else:
                     for leg in initial_legs:
                         self._send_entry(session, leg, symbol, float(volume),
-                                         decision.get("price") if decision["kind"] == "limit" else None)
+                                         decision.get("price") if decision["kind"] == "limit" else None,
+                                         market_relative_pending=bool(decision.get("market_relative")))
                         session["initial"].append(leg)
                         self._save()
                     if race_active:
                         for leg in reentry_legs:
                             self._send_entry(session, leg, symbol, float(volume),
-                                             reentry_decision.get("price"))
+                                             reentry_decision.get("price"),
+                                             market_relative_pending=bool(reentry_decision.get("market_relative")))
                             session["reentry_orders"].append(leg)
                             self._save()
             except Exception:
@@ -680,6 +786,15 @@ class VisionariosTradeManager:
             "type_filling": self.executor._fill_mode(info),
         }
         result = mt5.order_send(request)
+        log_event(
+            "mt5_position_close_request", chat_id=session.get("chat_id"),
+            signal_message_id=session.get("message_id"), group=session.get("group"),
+            session_key=session.get("key"), ticket=int(pos.ticket),
+            cause=str(reason), close_price=request["price"], volume=request["volume"],
+            retcode=getattr(result, "retcode", None),
+            comment=getattr(result, "comment", None),
+            last_error=mt5.last_error() if result is None else None,
+        )
         if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
             return False
         leg["exit_reason"] = reason
@@ -697,7 +812,20 @@ class VisionariosTradeManager:
                    "tp": round(float(tp if tp is not None else position.tp), mt5.symbol_info(session["symbol"]).digits),
                    "magic": 71212417}
         result = mt5.order_send(request)
-        if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
+        log_event(
+            "mt5_position_levels_request", chat_id=session.get("chat_id"),
+            signal_message_id=session.get("message_id"), group=session.get("group"),
+            ticket=ticket, stage=leg.get("stage", "initial"),
+            requested_sl=request["sl"], requested_tp=request["tp"],
+            previous_sl=float(position.sl or 0), previous_tp=float(position.tp or 0),
+            retcode=getattr(result, "retcode", None),
+            comment=getattr(result, "comment", None),
+            last_error=mt5.last_error() if result is None else None,
+        )
+        no_changes = getattr(mt5, "TRADE_RETCODE_NO_CHANGES", 10025)
+        if result is None or result.retcode not in {
+            mt5.TRADE_RETCODE_DONE, no_changes,
+        }:
             return False
         if sl is not None: leg["sl"] = float(sl)
         if tp is not None:
@@ -782,6 +910,14 @@ class VisionariosTradeManager:
             self._demo(leg["symbol"], leg.get("account_login"), leg.get("account_server"))
         result = mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": ticket,
                                  "magic": 71212417})
+        log_event(
+            "mt5_pending_cancel_request", chat_id=leg.get("chat_id"),
+            signal_message_id=leg.get("signal_message_id"), group=leg.get("group"),
+            ticket=ticket, symbol=leg.get("symbol"),
+            retcode=getattr(result, "retcode", None),
+            comment=getattr(result, "comment", None),
+            last_error=mt5.last_error() if result is None else None,
+        )
         if result is not None and result.retcode == mt5.TRADE_RETCODE_DONE:
             leg["pending"] = False
             leg["exit_reason"] = "cancelled"
@@ -882,7 +1018,10 @@ class VisionariosTradeManager:
                                  "price": float(order.price_open), "sl": float(order.sl or leg["sl"]),
                                  "tp": float(target), "type_time": mt5.ORDER_TIME_GTC,
                                  "expiration": 0})
-        if result is None or result.retcode != mt5.TRADE_RETCODE_DONE: return False
+        no_changes = getattr(mt5, "TRADE_RETCODE_NO_CHANGES", 10025)
+        if result is None or result.retcode not in {
+            mt5.TRADE_RETCODE_DONE, no_changes,
+        }: return False
         leg["tp"] = target
         return True
 
@@ -922,6 +1061,14 @@ class VisionariosTradeManager:
                     and int(s.get("message_id", -1)) == int(message_id)
                     and s.get("status") not in {"closed", "cancelled"}), None)
         if old is None or signal is None: return None
+        log_event(
+            "signal_levels_update_attempt", trigger_message_id=int(message_id),
+            signal_message_id=int(old.get("message_id", -1)), chat_id=int(chat_id),
+            group=group_name, trigger="telegram_edit", new_levels=signal,
+            old_levels={"entry": old.get("entry"), "sl": old.get("entry_sl"),
+                        "reentry": old.get("reentry"), "reentry_sl": old.get("reentry_sl"),
+                        "tp": old.get("targets")},
+        )
         validate_signal_levels(signal)
         if old["side"] != signal["direction"]:
             if not self._close_session(old, "Señal Invertida"):
@@ -972,6 +1119,10 @@ class VisionariosTradeManager:
                             tp=desired_tp if desired_tp is not None else 0.0,
                         ) and update_ok
         if not update_ok:
+            log_event("signal_levels_update_result", chat_id=int(chat_id),
+                      trigger_message_id=int(message_id),
+                      signal_message_id=int(old.get("message_id", -1)),
+                      success=False, fallback="close_then_reevaluate")
             if self._close_session(old, "Niveles actualizados"):
                 self._save()
                 retried = self.submit(chat_id, group_name, message_id, signal, symbol, volume)
@@ -980,6 +1131,9 @@ class VisionariosTradeManager:
             self._save()
             return "VISIONARIOS · MT5 rechazó niveles editados y no confirmó el cierre; revisa las órdenes."
         self._save()
+        log_event("signal_levels_update_result", chat_id=int(chat_id),
+                  trigger_message_id=int(message_id),
+                  signal_message_id=int(old.get("message_id", -1)), success=True)
         self._emit("visionarios_targets", old)
         return "VISIONARIOS · señal editada; actualicé sus niveles sin duplicar la entrada."
 
@@ -998,7 +1152,20 @@ class VisionariosTradeManager:
                                  "price": round(float(price), mt5.symbol_info(session["symbol"]).digits),
                                  "sl": float(leg["sl"]), "tp": float(target or 0),
                                  "type_time": mt5.ORDER_TIME_GTC, "expiration": 0})
-        if result is None or result.retcode != mt5.TRADE_RETCODE_DONE: return False
+        log_event(
+            "mt5_pending_levels_request", chat_id=session.get("chat_id"),
+            signal_message_id=session.get("message_id"), group=session.get("group"),
+            ticket=int(leg.get("ticket", 0) or 0), stage=leg.get("stage", "initial"),
+            requested_price=round(float(price), mt5.symbol_info(session["symbol"]).digits),
+            requested_sl=float(leg["sl"]), requested_tp=float(target or 0),
+            retcode=getattr(result, "retcode", None),
+            comment=getattr(result, "comment", None),
+            last_error=mt5.last_error() if result is None else None,
+        )
+        no_changes = getattr(mt5, "TRADE_RETCODE_NO_CHANGES", 10025)
+        if result is None or result.retcode not in {
+            mt5.TRADE_RETCODE_DONE, no_changes,
+        }: return False
         leg["pending_price"] = float(price)
         return True
 
@@ -1031,6 +1198,14 @@ class VisionariosTradeManager:
 
     def _close_session(self, session, cause, *, notify_closures=True):
         self._demo(session["symbol"], session.get("account_login"), session.get("account_server"))
+        log_event(
+            "sequence_close_requested", chat_id=session.get("chat_id"),
+            signal_message_id=session.get("message_id"), group=session.get("group"),
+            session_key=session.get("key"), cause=str(cause),
+            status_before=session.get("status"),
+            tickets=[int(leg.get("ticket", 0) or 0) for leg in
+                     session["initial"] + session["reentry_orders"] + session.get("race_losers", [])],
+        )
         success = True
         for leg in session["initial"] + session["reentry_orders"] + session.get("race_losers", []):
             self._promote_filled(leg, session)
@@ -1059,6 +1234,15 @@ class VisionariosTradeManager:
                        "type_time": mt5.ORDER_TIME_GTC,
                        "type_filling": self.executor._fill_mode(mt5.symbol_info(pos.symbol))}
                 result = mt5.order_send(req)
+                log_event(
+                    "mt5_position_close_request", chat_id=session.get("chat_id"),
+                    signal_message_id=session.get("message_id"), group=session.get("group"),
+                    session_key=session.get("key"), ticket=int(pos.ticket),
+                    cause=str(cause), close_price=req["price"], volume=req["volume"],
+                    retcode=getattr(result, "retcode", None),
+                    comment=getattr(result, "comment", None),
+                    last_error=mt5.last_error() if result is None else None,
+                )
                 if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
                     success = False
         remaining = True
@@ -1072,6 +1256,12 @@ class VisionariosTradeManager:
                 break
             time.sleep(.05)
         success = success and not remaining
+        log_event(
+            "sequence_close_result", chat_id=session.get("chat_id"),
+            signal_message_id=session.get("message_id"), group=session.get("group"),
+            session_key=session.get("key"), cause=str(cause), success=bool(success),
+            remaining=bool(remaining),
+        )
         if success:
             session["status"] = "cancelled"
             session["final_cause"] = str(cause)
@@ -1337,6 +1527,18 @@ class VisionariosTradeManager:
                 self._emit("visionarios_be", session, leg)
 
     def _emit(self, kind, session, leg=None, **extra):
+        log_event(
+            "trade_state_event", event_type=kind,
+            chat_id=session.get("chat_id"), group=session.get("group"),
+            signal_message_id=session.get("message_id"),
+            session_key=session.get("key"), side=session.get("side"),
+            symbol=session.get("symbol"), extra=extra,
+            leg={key: (leg or {}).get(key) for key in (
+                "ticket", "stage", "tp_index", "pending", "pending_price",
+                "entry_price", "sl", "tp", "signal_tp", "exit_reason",
+                "realized_profit", "realized_pips", "be_done", "cruise",
+            )},
+        )
         if self.notify:
             report_legs = [dict(x) for x in session["initial"] + session["reentry_orders"]]
             tick = mt5.symbol_info_tick(session["symbol"]) if mt5 else None
@@ -1436,8 +1638,10 @@ class VisionariosTradeManager:
                 if session.get("status") in {"closed", "cancelled"}:
                     continue
                 try:
-                    self._demo(session["symbol"], session.get("account_login"),
-                               session.get("account_server"))
+                    _account, _symbol_info = self._demo(
+                        session["symbol"], session.get("account_login"),
+                        session.get("account_server"),
+                    )
                     tick = mt5.symbol_info_tick(session["symbol"])
                     info = mt5.symbol_info(session["symbol"])
                     if tick is None or info is None:
@@ -1470,6 +1674,9 @@ class VisionariosTradeManager:
                             entry + (0.3 if side == "BUY" else -0.3)
                         )
                         leg_data = {
+                            "ticket": ticket,
+                            "volume": float(position.volume if position is not None
+                                            else leg.get("volume") or session.get("volume") or 0),
                             "stage": str(leg.get("stage") or "initial"),
                             "tp_index": int(leg.get("tp_index") or 1),
                             "state": "pending" if pending else "open",
@@ -1479,6 +1686,8 @@ class VisionariosTradeManager:
                             "sl": float(sl) if sl is not None else None,
                             "be": be_price,
                             "be_published": published_be is not None,
+                            "be_done": bool(leg.get("be_done")),
+                            "cruise": bool(leg.get("cruise")),
                             "market_price": quote,
                             "digits": int(info.digits),
                             "pips": ((quote-entry) if side == "BUY" else (entry-quote)) * PIPS_PER_PRICE_UNIT,
@@ -1557,8 +1766,10 @@ class VisionariosTradeManager:
                 if was_terminal and (session.get("close_notified") or session.get("final_cause")):
                     continue
                 try:
-                    self._demo(session["symbol"], session.get("account_login"),
-                               session.get("account_server"))
+                    _account, symbol_info = self._demo(
+                        session["symbol"], session.get("account_login"),
+                        session.get("account_server"),
+                    )
                     if was_terminal:
                         recovery_role = self._terminal_recovery_role(session)
                         if not recovery_role:
@@ -1650,6 +1861,7 @@ class VisionariosTradeManager:
                         decision = entry_action(
                             session["side"], float(session["reentry"]),
                             float(quote[1] if session["side"] == "BUY" else quote[0]),
+                            self._minimum_entry_improvement(symbol_info),
                         )
                         reentry_legs = self._make_legs(
                             "reentry", session["reentry_sl"], reentry_targets,
@@ -1658,8 +1870,11 @@ class VisionariosTradeManager:
                             self._send_entry(
                                 session, leg, session["symbol"], float(session["volume"]),
                                 decision.get("price") if decision["kind"] == "limit" else None,
+                                market_relative_pending=bool(decision.get("market_relative")),
                             )
                             session["reentry_orders"].append(leg)
+                        if decision.get("market_relative") and reentry_legs:
+                            decision["price"] = reentry_legs[0].get("pending_price")
                         session["waiting_reentry"] = False
                         session["status"] = "reentry_pending" if decision["kind"] == "limit" else "reentry_open"
                         session["reentry_decision"] = decision

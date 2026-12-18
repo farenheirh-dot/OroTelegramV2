@@ -1,5 +1,51 @@
 # Historial de versiones
 
+## 1.56 - 2026-12-17
+
+- Integrar en el panel la API de solo lectura para la APK y el enlace HTTPS temporal de Cloudflare
+- Mostrar y permitir copiar el enlace y token de acceso de la APK desde OroTelegramV2
+- Iniciar API y túnel al abrir OroTelegramV2 y detenerlos al cerrar el programa
+- Mantener el TP de señal visible en la APK después de BE; ocultar la entrada desde la protección
+- Cambiar la referencia visual al piso dinámico +90 pips cuando se activa el Crucero y mostrar la distancia vivo
+- Añadir un indicador verde/rojo de conexión MT5 en el widget y en la notificación de pantalla bloqueada
+
+## 1.55 - 2026-12-17
+
+- Mantener el mensaje de operación iniciada al cerrar la señal y detener su seguimiento automático sin borrarlo
+- Enviar los estados posteriores de la señal como respuestas citadas al mensaje de operación iniciada
+- Conservar el mensaje inicial de entrada cuando se activa la reentrada
+
+## 1.54 - 2026-12-17
+
+- Añadir un botón de Resultados al menú privado de Telegram con consulta por día
+- Desglosar entrada inicial y reentrada en líneas separadas con la hora original de la señal y sus pips realizados
+- Incluir neto diario y acumulado semanal de pips en los resultados
+
+## 1.53 - 2026-12-17
+
+- Clasificar el cierre individual de un SL protegido con resultado de pips no negativo como breakeven, alineándolo con el cierre de la secuencia
+
+## 1.52 - 2026-12-17
+
+- Ajustar las pendientes de mejora de 1 pip al mínimo real de stops del símbolo más un tick de margen
+- Aplicar el cálculo dinámico tanto a la entrada inicial como a la reentrada y recalcular con la cotización justo antes del envío
+
+## 1.51 - 2026-12-17
+
+- Tratar la respuesta `TRADE_RETCODE_NO_CHANGES` de MT5 como actualización correcta cuando SL/TP ya coinciden
+- Evitar cerrar la secuencia ni reintentar entradas cuando la modificación solicitada no cambia los niveles existentes
+
+## 1.50 - 2026-12-17
+
+- Añadir un registro diagnóstico local con los mensajes operativos, su clasificación y referencias a respuestas
+- Registrar decisiones de entrada, intentos de modificar niveles, respuestas de MT5 y solicitudes/resultados de cierre
+- Guardar el diagnóstico solo en AppData con rotación; no se publica en Telegram ni contiene credenciales
+
+## 1.49 - 2026-12-16
+
+- Reconocer «colocamos BE» y «colocamos breakeven» como órdenes manuales para mover a BE
+- Esperar 15 segundos antes de ejecutar cancelaciones del experto; si borra el mensaje en ese plazo, descartar la cancelación
+
 ## 1.48 - 2026-12-16
 
 - Clasificar como cierre por Crucero las salidas por SL de MT5 cuando el trailing ya estaba activo

@@ -106,6 +106,18 @@ class TradeHistory:
                 )
                 connection.execute(
                     """
+                    CREATE TABLE IF NOT EXISTS visionarios_stage_results (
+                        trade_id TEXT NOT NULL,
+                        stage TEXT NOT NULL CHECK (stage IN ('initial', 'reentry')),
+                        pips REAL NOT NULL,
+                        gross_profit REAL NOT NULL,
+                        outcome TEXT NOT NULL,
+                        PRIMARY KEY (trade_id, stage)
+                    )
+                    """
+                )
+                connection.execute(
+                    """
                     CREATE TABLE IF NOT EXISTS trade_order_counts (
                         trade_id TEXT PRIMARY KEY,
                         order_count INTEGER NOT NULL
@@ -153,6 +165,10 @@ class TradeHistory:
                     "SELECT trade_id, order_count FROM trade_order_counts"
                 )
             }
+            stage_rows = [dict(row) for row in connection.execute(
+                "SELECT trade_id, stage, pips, gross_profit, outcome "
+                "FROM visionarios_stage_results"
+            )]
 
         roots: dict[str, dict] = {}
         for row in rows:
@@ -170,14 +186,28 @@ class TradeHistory:
             if is_root:
                 roots[trade_id] = row
 
+        stage_results: dict[str, list[dict]] = {}
+        for stage_row in stage_rows:
+            stage_results.setdefault(str(stage_row["trade_id"]), []).append(stage_row)
+
         operations = []
+        stage_operations = []
         waiting = 0
         for trade_id, row in roots.items():
             timestamp = datetime.fromisoformat(str(row["signal_at"]))
             if timestamp.tzinfo is None:
                 timestamp = timestamp.replace(tzinfo=timezone.utc)
-            if timestamp.astimezone(BOGOTA_TZ).date() != target_date:
+            signal_date = timestamp.astimezone(BOGOTA_TZ).date()
+            if signal_date != target_date:
                 continue
+            for stage_row in stage_results.get(trade_id, []):
+                stage_operations.append({
+                    **stage_row,
+                    "signal_at": str(row["signal_at"]),
+                    "signal_date": signal_date.isoformat(),
+                    "group_name": str(row["group_name"]),
+                    "side": str(row["side"]).upper(),
+                })
             execution_status = str(row["execution_status"])
             trade_status = str(row["trade_status"])
             if execution_status not in {"executed", "pending"}:
@@ -200,6 +230,19 @@ class TradeHistory:
             })
 
         known = [item for item in operations if item["result"] is not None]
+        stage_operations.sort(key=lambda item: (
+            item["signal_at"], 0 if item["stage"] == "initial" else 1,
+        ))
+        stage_pips_total = round(sum(float(item["pips"]) for item in stage_operations), 2)
+        week_start = target_date - timedelta(days=target_date.weekday())
+        weekly_pips = 0.0
+        for trade_id, row in roots.items():
+            timestamp = datetime.fromisoformat(str(row["signal_at"]))
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.replace(tzinfo=timezone.utc)
+            signal_date = timestamp.astimezone(BOGOTA_TZ).date()
+            if week_start <= signal_date <= target_date:
+                weekly_pips += sum(float(item["pips"]) for item in stage_results.get(trade_id, []))
         outcomes = [str(item["close_reason"]).casefold() for item in operations]
         counts = {
             "buys": sum(1 for item in operations if item["side"] == "BUY"),
@@ -215,6 +258,10 @@ class TradeHistory:
             "ready": waiting == 0,
             "waiting": waiting,
             "operations": operations,
+            "stage_operations": stage_operations,
+            "pips_total": stage_pips_total,
+            "weekly_pips": round(weekly_pips, 2),
+            "stage_reporting": True,
             "signals": len(operations),
             "orders": sum(item["order_count"] for item in operations),
             "wins": sum(1 for item in known if item["result"] > 0),
@@ -515,6 +562,8 @@ class TradeHistory:
             self.record_order_count(trade_id, len(event.get("tickets") or []))
         elif event_type == "visionarios_opened" and trade_id:
             self.record_order_count(trade_id, len(event.get("legs") or []))
+        if event_type == "visionarios_closed" and trade_id:
+            self._record_visionarios_stage_results(trade_id, event)
         if trade_id:
             with self._lock, closing(self._connect()) as connection:
                 with connection:
@@ -650,6 +699,50 @@ class TradeHistory:
             close_outcome = reason
         if close_outcome is not None:
             self._record_closed_balance(event, trade_id, close_outcome)
+
+
+    def _record_visionarios_stage_results(self, trade_id: str, event: dict) -> None:
+        """Persist one aggregate result for the initial and reentry stages."""
+        grouped: dict[str, list[dict]] = {"initial": [], "reentry": []}
+        for leg in event.get("legs") or []:
+            stage = str(leg.get("stage") or "").casefold()
+            if stage not in grouped or leg.get("realized_pips") is None:
+                continue
+            grouped[stage].append(leg)
+        rows = []
+        for stage, legs in grouped.items():
+            if not legs:
+                continue
+            pips = sum(float(leg.get("realized_pips") or 0) for leg in legs)
+            profit = sum(float(leg.get("realized_profit") or 0) for leg in legs)
+            exits = [(str(leg.get("exit_reason") or "").casefold(),
+                      float(leg.get("realized_pips") or 0)) for leg in legs]
+            stop_results = [result for reason, result in exits if reason == "sl"]
+            if stop_results and all(result >= 0 for result in stop_results):
+                outcome = "breakeven"
+            elif stop_results:
+                outcome = "sl"
+            elif exits and all(reason == "tp" for reason, _ in exits):
+                outcome = "tp"
+            else:
+                outcome = str(event.get("outcome") or "closed").casefold()
+            rows.append((str(trade_id), stage, round(pips, 4), round(profit, 2), outcome))
+        if not rows:
+            return
+        with self._lock, closing(self._connect()) as connection:
+            with connection:
+                connection.executemany(
+                    """
+                    INSERT INTO visionarios_stage_results
+                    (trade_id, stage, pips, gross_profit, outcome)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(trade_id, stage) DO UPDATE SET
+                        pips = excluded.pips,
+                        gross_profit = excluded.gross_profit,
+                        outcome = excluded.outcome
+                    """,
+                    rows,
+                )
 
     def list_recent(self, limit: int = 100, offset: int = 0) -> tuple[list[dict], int]:
         limit = max(1, min(int(limit), 500))

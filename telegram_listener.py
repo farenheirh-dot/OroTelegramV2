@@ -19,10 +19,13 @@ import re
 import secrets
 import shutil
 import sqlite3
+import subprocess
 import threading
 import unicodedata
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 try:
     from telethon import TelegramClient, events
@@ -30,6 +33,11 @@ try:
 except ImportError:  # Provide a helpful screen when setup has not been run.
     TelegramClient = events = None
     SessionPasswordNeededError = Exception
+
+try:
+    import MetaTrader5 as mt5
+except ImportError:
+    mt5 = None
 
 try:
     from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageGrab, ImageOps, ImageStat, ImageTk
@@ -70,8 +78,9 @@ from group_rules import (
 )
 from telegram_control import TelegramControlBot
 from trade_history import TradeHistory, format_history_timestamp
+from diagnostics import log_event
 from visionarios import (
-    VisionariosTradeManager, parse_visionarios_signal,
+    PIPS_PER_PRICE_UNIT, VisionariosTradeManager, parse_visionarios_signal,
     parse_target_update, uses_visionarios_strategy,
 )
 
@@ -107,9 +116,14 @@ def _is_manual_breakeven_text(text):
     normalized = unicodedata.normalize("NFKC", str(text or "")).upper()
     normalized = re.sub(r"\s+", " ", normalized)
     return bool(re.search(
-        r"\bCOLOQUEN\s+(?:BE|BREAKEVEN)\b|\bBREAK\b",
+        r"\b(?:COLOQUEN|COLOCAMOS)\s+(?:BE|BREAKEVEN)\b|\bBREAK\b",
         normalized,
     ))
+
+
+def _is_cancel_signal_text(text):
+    normalized = unicodedata.normalize("NFKC", str(text or "")).upper()
+    return bool(re.search(r"\b(?:CANCELADA|CANCELEN)\b", normalized))
 
 
 def _is_invalidation_text(text):
@@ -642,6 +656,7 @@ class TelegramMonitor:
         self.pending_password = False
         self.message_handlers: dict[int, object] = {}
         self.edited_handlers: dict[int, object] = {}
+        self.pending_cancel_message_tasks: dict[tuple[int, int], asyncio.Task] = {}
         self.deletion_handler = None
         self.telegram_update_lock = None
         self.mt5_monitor_task = None
@@ -652,6 +667,12 @@ class TelegramMonitor:
             notify=lambda event: self.events.put(("trade_notification", event)),
         ) if self.trade_executor else None
         self.trade_history = TradeHistory()
+        self.mobile_httpd = None
+        self.mobile_tunnel = None
+        self.mobile_token = self._load_mobile_widget_token()
+        self.mobile_url = ""
+        self.mobile_bridge_status = "Iniciando conexión para la APK…"
+        self.mobile_token_visible = False
         self.group_rules_error = None
         try:
             self.group_rules = load_group_rules(GROUP_RULES_FILE)
@@ -691,10 +712,178 @@ class TelegramMonitor:
             )
         self._restore_login_template()
         self._restore_control_bot_config()
+        self._start_mobile_widget_access()
+        self.root.after(1000, self._refresh_mobile_widget_status)
         self.root.after(150, self._drain_events)
         self.root.after(700, self._start_saved_control_bot)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         threading.Thread(target=self._run_loop, daemon=True).start()
+
+    @staticmethod
+    def _load_mobile_widget_token() -> str:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        path = APP_DIR / "mobile_widget.token"
+        try:
+            value = path.read_text(encoding="utf-8").strip()
+            if len(value) >= 32:
+                return value
+        except OSError:
+            pass
+        value = secrets.token_urlsafe(36)
+        path.write_text(value, encoding="utf-8")
+        return value
+
+    def _mobile_status_payload(self) -> dict:
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        terminal = mt5.terminal_info() if mt5 is not None else None
+        account = mt5.account_info() if mt5 is not None else None
+        if terminal is None or account is None or not bool(getattr(terminal, "connected", True)):
+            return {"ok": False, "error": "MT5 desconectado en este PC", "trades": [], "updated": now}
+        try:
+            snapshots = self.visionarios_manager.live_status() if self.visionarios_manager else []
+        except Exception as exc:
+            return {"ok": False, "error": f"No se pudo leer MT5: {exc}", "trades": [], "updated": now}
+        trades = []
+        for session in snapshots:
+            side = str(session.get("side") or "BUY").upper()
+            for index, leg in enumerate(session.get("legs") or []):
+                entry = float(leg.get("entry") or 0)
+                market = float(leg.get("market_price") or session.get("market_price") or 0)
+                sl = float(leg.get("sl") or 0)
+                tp = float(leg.get("tp") or 0)
+                favorable = ((market - entry) if side == "BUY" else (entry - market)) * PIPS_PER_PRICE_UNIT
+                stop_pips = ((sl - entry) if side == "BUY" else (entry - sl)) * PIPS_PER_PRICE_UNIT
+                if bool(leg.get("cruise")) and stop_pips >= 89.5:
+                    phase = "cruise"
+                elif bool(leg.get("be_done")):
+                    phase = "protected"
+                else:
+                    phase = "active"
+                status = str(leg.get("state") or "open").upper()
+                trades.append({
+                    "ticket": str(leg.get("ticket") or f"{session.get('session_key','')}-{index}"),
+                    "session_key": str(session.get("session_key") or ""),
+                    "symbol": str(session.get("symbol") or ""), "side": side,
+                    "stage": str(leg.get("stage") or "initial"), "status": status,
+                    "volume": float(leg.get("volume") or 0.01),
+                    "entry": entry, "sl": sl, "tp": tp if phase != "cruise" else 0,
+                    "market": market, "profit": float(leg.get("profit") or 0),
+                    "digits": int(leg.get("digits") or session.get("digits") or 2),
+                    "phase": phase, "show_entry": phase == "active",
+                    "sl_label": "Piso dinámico +90" if phase == "cruise" else "BE +3" if phase == "protected" else "SL",
+                    "tp_label": "TP de señal" if phase != "cruise" else "",
+                    "pips": favorable, "stop_pips": stop_pips,
+                    "gap_pips": max(0.0, favorable - stop_pips),
+                    "progress": 50,
+                })
+        return {
+            "ok": True, "account": str(account.login), "server": str(account.server),
+            "currency": str(account.currency), "trades": trades, "updated": now,
+        }
+
+    def _start_mobile_widget_access(self) -> None:
+        if self.mobile_httpd is None:
+            owner = self
+
+            class MobileHandler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if urlparse(self.path).path != "/api/status":
+                        self.send_error(404)
+                        return
+                    if not secrets.compare_digest(
+                        self.headers.get("Authorization", ""), f"Bearer {owner.mobile_token}"
+                    ):
+                        self.send_error(401, "Unauthorized")
+                        return
+                    try:
+                        payload = owner._mobile_status_payload()
+                        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except Exception:
+                        self.send_error(503, "MT5 status unavailable")
+
+                def log_message(self, _fmt, *_args):
+                    return
+
+            try:
+                self.mobile_httpd = ThreadingHTTPServer(("127.0.0.1", 8766), MobileHandler)
+                threading.Thread(target=self.mobile_httpd.serve_forever, daemon=True).start()
+                self.mobile_bridge_status = "API local activa · solo lectura. Buscando túnel seguro…"
+            except OSError as exc:
+                self.mobile_bridge_status = f"No se pudo abrir la API local: {exc}"
+                return
+        tunnel_exe = (
+            Path(__file__).resolve().parent.parent / "OroTradeWidget" / "bridge" / "cloudflared.exe"
+        )
+        tunnel_cmd = str(tunnel_exe) if tunnel_exe.is_file() else shutil.which("cloudflared")
+        if not tunnel_cmd:
+            self.mobile_bridge_status = "API local activa, pero falta cloudflared.exe para generar el enlace HTTPS."
+            return
+        if self.mobile_tunnel and self.mobile_tunnel.poll() is None:
+            return
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self.mobile_tunnel = subprocess.Popen(
+                [tunnel_cmd, "tunnel", "--url", "http://127.0.0.1:8766"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", errors="replace", creationflags=creation_flags,
+            )
+            threading.Thread(target=self._read_mobile_tunnel_output, daemon=True).start()
+            self.mobile_bridge_status = "API local activa · esperando enlace HTTPS de Cloudflare…"
+        except OSError as exc:
+            self.mobile_bridge_status = f"No se pudo iniciar Cloudflare Tunnel: {exc}"
+
+    def _read_mobile_tunnel_output(self) -> None:
+        process = self.mobile_tunnel
+        if process is None or process.stdout is None:
+            return
+        for line in process.stdout:
+            match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line, re.I)
+            if match:
+                self.mobile_url = match.group(0)
+                self.mobile_bridge_status = "APK conectada al túnel HTTPS · enlace temporal de esta sesión."
+                self.events.put(("mobile_access_update", None))
+        if process.poll() is not None:
+            self.mobile_bridge_status = "El túnel de Cloudflare se desconectó. Reinicia OroTelegramV2 para reconectarlo."
+            self.events.put(("mobile_access_update", None))
+
+    def _refresh_mobile_widget_status(self) -> None:
+        if not self.root.winfo_exists():
+            return
+        if hasattr(self, "mobile_status_label"):
+            color = "#57d99a" if self.mobile_url else "#e0a34a"
+            self.mobile_status_label.configure(text=self.mobile_bridge_status, fg=color)
+            self._set_readonly_entry(self.mobile_url_entry, self.mobile_url or "Esperando enlace HTTPS…")
+            self._set_readonly_entry(self.mobile_token_entry, self.mobile_token)
+        self.root.after(1000, self._refresh_mobile_widget_status)
+
+    @staticmethod
+    def _set_readonly_entry(entry, value: str) -> None:
+        entry.configure(state="normal")
+        if entry.get() != value:
+            entry.delete(0, "end")
+            entry.insert(0, value)
+        entry.configure(state="readonly")
+
+    def _copy_mobile_value(self, value: str) -> None:
+        if not value:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(value)
+        self.mobile_bridge_status = "Copiado al portapapeles."
+        self.mobile_status_label.configure(text=self.mobile_bridge_status, fg="#57d99a")
+
+    def _toggle_mobile_token_visibility(self) -> None:
+        self.mobile_token_visible = not self.mobile_token_visible
+        self.mobile_token_entry.configure(show="" if self.mobile_token_visible else "•")
+        self.mobile_token_visibility_button.configure(
+            text="OCULTAR" if self.mobile_token_visible else "MOSTRAR",
+        )
 
     def _build_ui(self) -> None:
         style = ttk.Style()
@@ -957,6 +1146,47 @@ class TelegramMonitor:
             font=("Segoe UI", 7), wraplength=430, justify="left",
         )
         self.control_status.pack(fill="x", pady=(4, 0))
+
+        tk.Frame(controls_card, bg="#303943", height=1).pack(fill="x", pady=(6, 5))
+        tk.Label(
+            controls_card, text="CONEXIÓN APK · SOLO LECTURA",
+            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w")
+        mobile_url_row = tk.Frame(controls_card, bg="#18212a")
+        mobile_url_row.pack(fill="x", pady=(3, 2))
+        self.mobile_url_entry = tk.Entry(
+            mobile_url_row, bg="#111820", fg="#e8edf2", relief="flat",
+            font=("Segoe UI", 7), state="readonly",
+        )
+        self.mobile_url_entry.pack(side="left", fill="x", expand=True, ipady=3)
+        tk.Button(
+            mobile_url_row, text="COPIAR", command=lambda: self._copy_mobile_value(self.mobile_url),
+            bg="#344454", activebackground="#405363", fg="white", relief="flat",
+            padx=6, font=("Segoe UI", 7, "bold"), cursor="hand2",
+        ).pack(side="left", padx=(5, 0))
+        mobile_token_row = tk.Frame(controls_card, bg="#18212a")
+        mobile_token_row.pack(fill="x", pady=(0, 2))
+        self.mobile_token_entry = tk.Entry(
+            mobile_token_row, bg="#111820", fg="#e8edf2", relief="flat",
+            font=("Segoe UI", 7), show="•", state="readonly",
+        )
+        self.mobile_token_entry.pack(side="left", fill="x", expand=True, ipady=3)
+        tk.Button(
+            mobile_token_row, text="COPIAR TOKEN", command=lambda: self._copy_mobile_value(self.mobile_token),
+            bg="#344454", activebackground="#405363", fg="white", relief="flat",
+            padx=6, font=("Segoe UI", 7, "bold"), cursor="hand2",
+        ).pack(side="left", padx=(5, 0))
+        self.mobile_token_visibility_button = tk.Button(
+            mobile_token_row, text="MOSTRAR", command=self._toggle_mobile_token_visibility,
+            bg="#344454", activebackground="#405363", fg="white", relief="flat",
+            padx=6, font=("Segoe UI", 7, "bold"), cursor="hand2",
+        )
+        self.mobile_token_visibility_button.pack(side="left", padx=(4, 0))
+        self.mobile_status_label = tk.Label(
+            controls_card, text=self.mobile_bridge_status, bg="#18212a", fg="#9aa6b2",
+            anchor="w", font=("Segoe UI", 7), wraplength=430, justify="left",
+        )
+        self.mobile_status_label.pack(fill="x", pady=(2, 0))
 
         activity = tk.Frame(
             workspace, bg="#18212a", padx=10, pady=8,
@@ -2130,9 +2360,54 @@ class TelegramMonitor:
             target_id = int(dialog.id)
             chat_name = dialog.name
 
+            def cancel_staged_message(chat_id, message_id):
+                key = (int(chat_id), int(message_id))
+                task = self.pending_cancel_message_tasks.pop(key, None)
+                if task and not task.done():
+                    task.cancel()
+                    return True
+                return False
+
+            def stage_cancel_message(chat_id, message_id, text, reply_to):
+                key = (int(chat_id), int(message_id))
+                cancel_staged_message(*key)
+
+                async def confirm_after_grace_period():
+                    try:
+                        await asyncio.sleep(15)
+                        async with self.telegram_update_lock:
+                            current = self.pending_cancel_message_tasks.get(key)
+                            if current is not asyncio.current_task():
+                                return
+                            self.pending_cancel_message_tasks.pop(key, None)
+                            result = await asyncio.to_thread(
+                                self.visionarios_manager.cancel_text,
+                                chat_id, chat_name, text, reply_to=reply_to,
+                            )
+                            if result:
+                                self.events.put(("trade_status", result))
+                    except asyncio.CancelledError:
+                        return
+
+                self.pending_cancel_message_tasks[key] = asyncio.create_task(
+                    confirm_after_grace_period()
+                )
+
             async def process_message(event, is_edit=False):
                 msg = event.message
                 text = msg.message or ""
+                chat_id = int(event.chat_id or target_id)
+                cancellation_key = (chat_id, int(msg.id))
+                if is_edit and cancellation_key in self.pending_cancel_message_tasks:
+                    if _is_cancel_signal_text(text):
+                        stage_cancel_message(
+                            chat_id, int(msg.id), text,
+                            getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None),
+                        )
+                        self.events.put(("trade_status", "VISIONARIOS · revisando cancelación del experto durante 15 segundos."))
+                        return
+                    if cancel_staged_message(*cancellation_key):
+                        self.events.put(("trade_status", "VISIONARIOS · el experto editó el aviso de cancelación; no se canceló ninguna señal."))
                 self._schedule_screen_capture(
                     int(event.chat_id or target_id), int(msg.id), is_edit,
                 )
@@ -2195,7 +2470,6 @@ class TelegramMonitor:
                     alert_direction = None
                     history_direction = None
 
-                chat_id = int(event.chat_id or target_id)
                 operation_mode = (
                     self._group_operation_mode(chat_id)
                     if visionarios_mode else "read_only"
@@ -2282,6 +2556,23 @@ class TelegramMonitor:
                     ))
                 reply_object = getattr(msg, "reply_to", None)
                 reply_to_message_id = getattr(reply_object, "reply_to_msg_id", None)
+                if visionarios_mode and (
+                    vision_signal or is_edit or _is_manual_breakeven_text(text)
+                    or _is_cancel_signal_text(text) or _is_invalidation_text(text)
+                    or parse_target_update(text)
+                    or re.search(r"\b(?:XAUUSD|ENTRADA|REENTRADA|STOP\s*LOSS|\bSL\b|\bTP\b|\bBE\b|BREAKEVEN|BREAK)\b", text, re.I)
+                ):
+                    log_event(
+                        "telegram_trade_message", chat_id=chat_id, group=chat_name,
+                        message_id=int(msg.id), reply_to=reply_to_message_id,
+                        event_type="edited" if is_edit else "new",
+                        text=text, parsed_signal=vision_signal,
+                        parsed_targets=parse_target_update(text),
+                        manual_be=_is_manual_breakeven_text(text),
+                        cancellation=_is_cancel_signal_text(text),
+                        invalidation=_is_invalidation_text(text),
+                        operation_mode=operation_mode,
+                    )
                 if (visionarios_mode and operation_mode != "read_only"
                         and self.visionarios_manager and _is_invalidation_text(text)):
                     invalidation_result = await asyncio.to_thread(
@@ -2313,11 +2604,9 @@ class TelegramMonitor:
                     if edit_result:
                         self.events.put(("trade_status", edit_result))
                 if visionarios_mode and operation_mode != "read_only" and self.visionarios_manager:
-                    cancel_result = self.visionarios_manager.cancel_text(
-                        chat_id, chat_name, text, reply_to=reply_to_message_id,
-                    )
-                    if cancel_result:
-                        self.events.put(("trade_status", cancel_result))
+                    if _is_cancel_signal_text(text):
+                        stage_cancel_message(chat_id, int(msg.id), text, reply_to_message_id)
+                        self.events.put(("trade_status", "VISIONARIOS · cancelación del experto en espera de confirmación (15 segundos)."))
                         return
                 if not visionarios_mode and tp_hit and operation_mode == "read_only":
                     self.events.put((
@@ -2342,6 +2631,11 @@ class TelegramMonitor:
                         )
                         if result:
                             self.events.put(("trade_status", result))
+                            log_event(
+                                "telegram_target_update_result", chat_id=chat_id,
+                                group=chat_name, message_id=int(msg.id),
+                                reply_to=reply_to, targets=target_update, result=result,
+                            )
                 if history_direction:
                     history_signal_id = self._record_signal_history(
                         msg.date, chat_name, history_direction, chat_id, int(msg.id),
@@ -2356,14 +2650,9 @@ class TelegramMonitor:
                     elif not self.trade_executor:
                         result = "MT5 no disponible; la señal no se ejecutó."
                     elif visionarios_mode:
-                        cancel_result = (
-                            self.visionarios_manager.cancel_text(
-                                chat_id, chat_name, text, reply_to=reply_to_message_id,
-                            )
-                            if self.visionarios_manager else None
-                        )
-                        if cancel_result:
-                            result = cancel_result
+                        if _is_cancel_signal_text(text):
+                            stage_cancel_message(chat_id, int(msg.id), text, reply_to_message_id)
+                            result = "VISIONARIOS · cancelación del experto en espera de confirmación (15 segundos)."
                         elif not vision_signal:
                             result = "VISIONARIOS · mensaje sin señal operativa completa; no abrí órdenes."
                         elif not self.visionarios_manager:
@@ -2392,6 +2681,14 @@ class TelegramMonitor:
                     self._finalize_signal_history(
                         history_signal_id, result, chat_id, int(msg.id),
                     )
+                    if visionarios_mode:
+                        log_event(
+                            "telegram_signal_execution_result", chat_id=chat_id,
+                            group=chat_name, message_id=int(msg.id),
+                            reply_to=reply_to_message_id,
+                            event_type="edited" if is_edit else "new",
+                            parsed_signal=vision_signal, result=result,
+                        )
                     self.events.put(("trade_status", result))
 
             async def on_message(event):
@@ -2419,7 +2716,9 @@ class TelegramMonitor:
                                                         if int(d.id) == edited_chat_id), ""))
                         and self.visionarios_manager
                         and (self.visionarios_manager.has_message(edited_chat_id, edited_id)
+                             or (edited_chat_id, edited_id) in self.pending_cancel_message_tasks
                              or _is_manual_breakeven_text(event.message.message or "")
+                             or _is_cancel_signal_text(event.message.message or "")
                              or _is_invalidation_text(event.message.message or ""))
                     )
                     if visionarios_edit:
@@ -2445,6 +2744,18 @@ class TelegramMonitor:
                     except (TypeError, ValueError):
                         deleted_chat_id = None
                 for deleted_id in deleted_ids:
+                    if deleted_chat_id is not None:
+                        if (deleted_chat_id, int(deleted_id)) in self.pending_cancel_message_tasks:
+                            task = self.pending_cancel_message_tasks.pop(
+                                (deleted_chat_id, int(deleted_id)), None,
+                            )
+                            if task and not task.done():
+                                task.cancel()
+                            self.events.put((
+                                "trade_status",
+                                "VISIONARIOS · el experto eliminó el aviso dentro de 15 segundos; cancelación descartada.",
+                            ))
+                            continue
                     if deleted_chat_id is not None and self.visionarios_manager:
                         await asyncio.to_thread(
                             self.visionarios_manager.delete_message,
@@ -2456,6 +2767,10 @@ class TelegramMonitor:
         try:
             await self.client.set_receive_updates(True)
         except Exception as exc:
+            for task in self.pending_cancel_message_tasks.values():
+                if not task.done():
+                    task.cancel()
+            self.pending_cancel_message_tasks.clear()
             for handler in self.message_handlers.values():
                 self.client.remove_event_handler(handler)
             self.message_handlers.clear()
@@ -2488,6 +2803,10 @@ class TelegramMonitor:
         self.mt5_monitor_task = None
 
     async def _stop_listener(self) -> None:
+        for task in self.pending_cancel_message_tasks.values():
+            if not task.done():
+                task.cancel()
+        self.pending_cancel_message_tasks.clear()
         if self.client:
             for handler in self.message_handlers.values():
                 self.client.remove_event_handler(handler)
@@ -3914,6 +4233,21 @@ class TelegramMonitor:
             asyncio.run_coroutine_threadsafe(self.client.disconnect(), self.loop)
         if self.control_task and not self.control_task.done():
             self.control_task.cancel()
+        if self.mobile_httpd:
+            try:
+                self.mobile_httpd.shutdown()
+                self.mobile_httpd.server_close()
+            except OSError:
+                pass
+        if self.mobile_tunnel and self.mobile_tunnel.poll() is None:
+            try:
+                self.mobile_tunnel.terminate()
+                self.mobile_tunnel.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    self.mobile_tunnel.kill()
+                except OSError:
+                    pass
         self.root.destroy()
 
 
