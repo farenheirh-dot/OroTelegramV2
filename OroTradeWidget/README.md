@@ -11,6 +11,7 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 - Actualización cada 3 segundos mientras el seguimiento permanece activo.
 - Servicio foreground con reinicio solicitado al sistema si Android detiene el proceso.
 - Actualizaciones manuales desde GitHub Releases, con verificación SHA-256 e instalación confirmada por Android.
+- Dirección del Bridge y token guardados desde el diálogo de Configuración, fuera de la pantalla principal.
 - Ningún comando para enviar, modificar o cerrar operaciones.
 - Seguimiento visual por fases: SL/BE inicial, BE/TP protegido y piso dinámico de Crucero.
 

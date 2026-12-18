@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.ImageView
@@ -43,24 +44,23 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         val prefs = getSharedPreferences(MonitorService.PREFS, MODE_PRIVATE)
-        val host = findViewById<android.widget.EditText>(R.id.host_input)
-        val token = findViewById<android.widget.EditText>(R.id.token_input)
         status = findViewById(R.id.status_text)
         list = findViewById(R.id.trades_container)
         updateButton = findViewById(R.id.update_button)
         updateButton.setOnClickListener { checkForUpdate() }
-        host.setText(prefs.getString(MonitorService.HOST, ""))
-        token.setText(prefs.getString(MonitorService.TOKEN, ""))
         findViewById<Button>(R.id.connect_button).setOnClickListener {
-            val h = host.text.toString().trim().trimEnd('/')
-            val t = token.text.toString().trim()
-            if (h.isBlank() || t.isBlank()) { Toast.makeText(this, "Escribe dirección y token del Bridge", Toast.LENGTH_SHORT).show(); return@setOnClickListener }
-            prefs.edit().putString(MonitorService.HOST, h).putString(MonitorService.TOKEN, t).apply()
+            val host = prefs.getString(MonitorService.HOST, "").orEmpty()
+            val token = prefs.getString(MonitorService.TOKEN, "").orEmpty()
+            if (host.isBlank() || token.isBlank()) {
+                showConnectionSettings()
+                return@setOnClickListener
+            }
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 42)
             } else startMonitor()
         }
         findViewById<Button>(R.id.stop_button).setOnClickListener { stopService(Intent(this, MonitorService::class.java)); status.text = "Seguimiento detenido" }
+        findViewById<Button>(R.id.config_button).setOnClickListener { showConnectionSettings() }
         renderSaved()
     }
 
@@ -232,6 +232,52 @@ class MainActivity : Activity() {
         } catch (error: Exception) {
             Toast.makeText(this, error.message ?: "No se pudo abrir el instalador de Android.", Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun showConnectionSettings() {
+        val prefs = getSharedPreferences(MonitorService.PREFS, MODE_PRIVATE)
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val padding = (20 * resources.displayMetrics.density).toInt()
+            setPadding(padding, 0, padding, 0)
+        }
+        val hostInput = android.widget.EditText(this).apply {
+            hint = "https://...trycloudflare.com"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+            setText(prefs.getString(MonitorService.HOST, ""))
+        }
+        val tokenInput = android.widget.EditText(this).apply {
+            hint = "Token del Bridge"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+            setText(prefs.getString(MonitorService.TOKEN, ""))
+        }
+        fields.addView(hostInput)
+        fields.addView(tokenInput)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Configuración de conexión")
+            .setView(fields)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Guardar", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val host = hostInput.text.toString().trim().trimEnd('/')
+                val token = tokenInput.text.toString().trim()
+                if (host.isBlank() || token.isBlank()) {
+                    Toast.makeText(this, "Completa la dirección y el token del Bridge.", Toast.LENGTH_SHORT).show()
+                } else {
+                    prefs.edit()
+                        .putString(MonitorService.HOST, host)
+                        .putString(MonitorService.TOKEN, token)
+                        .apply()
+                    Toast.makeText(this, "Configuración guardada.", Toast.LENGTH_SHORT).show()
+                    dialog.dismiss()
+                }
+            }
+        }
+        dialog.show()
     }
 
     companion object {
