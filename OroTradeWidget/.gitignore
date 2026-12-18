@@ -1,0 +1,9 @@
+.gradle/
+**/build/
+local.properties
+bridge/.venv/
+bridge/__pycache__/
+bridge/access.token
+bridge/cloudflared.exe
+*.iml
+.idea/

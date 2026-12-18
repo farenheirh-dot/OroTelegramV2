@@ -16,3 +16,7 @@ BOT.zip
 *.sqlite3
 telegram_login.dpapi
 telegram_control.dpapi
+.gradle/
+**/build/
+local.properties
+*.apk

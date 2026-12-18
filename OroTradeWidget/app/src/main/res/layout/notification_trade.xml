@@ -1,0 +1,15 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="8dp" android:background="#15121E">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
+        <TextView android:id="@+id/notif_connection_dot" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="●" android:textColor="#F05454" android:textSize="11sp" android:layout_marginEnd="5dp" />
+        <TextView android:id="@+id/notif_title" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="MT5 · Conectando" android:textColor="#F5F1FF" android:textStyle="bold" android:textSize="14sp" />
+        <TextView android:id="@+id/notif_profit" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="—" android:textColor="#49E3A0" android:textStyle="bold" android:textSize="14sp" />
+    </LinearLayout>
+    <TextView android:id="@+id/notif_subtitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Esperando cotización" android:textColor="#B4ADC3" android:textSize="12sp" />
+    <ImageView android:id="@+id/notif_line" android:layout_width="match_parent" android:layout_height="18dp" android:layout_marginTop="7dp" android:scaleType="fitXY" android:contentDescription="Precio entre SL y TP" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+        <TextView android:id="@+id/notif_sl" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="SL —" android:textColor="#F28EA5" android:textSize="10sp" />
+        <TextView android:id="@+id/notif_entry" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:gravity="center" android:text="Entrada —" android:textColor="#E9D58E" android:textSize="10sp" />
+        <TextView android:id="@+id/notif_tp" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:gravity="right" android:text="TP —" android:textColor="#49E3A0" android:textSize="10sp" />
+    </LinearLayout>
+</LinearLayout>

@@ -1,0 +1,16 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:background="#0A0910">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="OroTradeWidget" android:textColor="#F5F1FF" android:textStyle="bold" android:textSize="25sp" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="Seguimiento MT5 · solo lectura" android:textColor="#A99FBF" android:textSize="14sp" />
+        <EditText android:id="@+id/host_input" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="22dp" android:hint="https://...trycloudflare.com" android:inputType="textUri" android:singleLine="true" android:textColor="#F5F1FF" android:textColorHint="#797188" android:backgroundTint="#9E85F5" />
+        <EditText android:id="@+id/token_input" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Token mostrado por el Bridge" android:inputType="textPassword" android:singleLine="true" android:textColor="#F5F1FF" android:textColorHint="#797188" android:backgroundTint="#9E85F5" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="14dp">
+            <Button android:id="@+id/connect_button" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="Conectar · cada 3 s" />
+            <Button android:id="@+id/stop_button" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Detener" />
+        </LinearLayout>
+        <Button android:id="@+id/update_button" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="Buscar actualización" />
+        <TextView android:id="@+id/status_text" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="Configura la dirección y el token del Bridge." android:textColor="#E8C977" android:textSize="13sp" />
+        <LinearLayout android:id="@+id/trades_container" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:layout_marginTop="18dp" />
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="18dp" android:text="El PC debe mantener MT5 y OroTradeWidget Bridge abiertos. En HiOS, permite notificaciones y excluye la app del ahorro de batería para sostener la conexión." android:textColor="#8F879E" android:textSize="12sp" />
+    </LinearLayout>
+</ScrollView>

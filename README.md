@@ -2,6 +2,10 @@
 
 **Versión 1.56.** Copiador DEMO especializado en las señales de **VISIONARIOS VIP** y **Prueba Alertas**. Otros grupos se muestran en el lector, pero quedan en solo lectura y no usan la operativa heredada. Las notificaciones muestran niveles con dinero y pips; Telegram ofrece una tarjeta de seguimiento por señal iniciada, actualizada cada 3 segundos por defecto.
 
+## OroTradeWidget para Android
+
+El proyecto Android está en [`OroTradeWidget`](OroTradeWidget/README.md). La APK más reciente y su checksum están en [GitHub Releases](https://github.com/farenheirh-dot/OroTelegramV2/releases/latest). Desde OroTradeWidget también puedes comprobar y descargar esa Release; Android solicita confirmar la instalación.
+
 Al iniciar OroTelegramV2 también inicia una API local de solo lectura y un túnel HTTPS para OroTradeWidget. En el panel **Conexión APK · solo lectura** copia la dirección y el token y pégalos una vez en la aplicación Android. El enlace temporal de Cloudflare cambia al reiniciar OroTelegramV2. No es necesario ejecutar el puente de MT5 por separado.
 
 ## Reglas de operación
