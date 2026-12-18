@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "com.orotradewidget"
     compileSdk = 35
+    buildFeatures { buildConfig = true }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -18,8 +19,8 @@ android {
         applicationId = "com.orotradewidget"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.3.1"
+        versionCode = 7
+        versionName = "0.4.0"
     }
 }
 

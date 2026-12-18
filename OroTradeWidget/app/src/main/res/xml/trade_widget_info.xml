@@ -1,4 +1,5 @@
 <appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:label="OroTradeWidget · Horizontal"
     android:minWidth="250dp"
     android:minHeight="108dp"
     android:initialLayout="@layout/widget_trade"

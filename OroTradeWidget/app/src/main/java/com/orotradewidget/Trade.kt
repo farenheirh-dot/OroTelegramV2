@@ -24,6 +24,7 @@ data class Trade(
     val stopPips: Double,
     val beTrigger: Double,
     val cruiseFloor: Double,
+    val profitTrend: String,
 ) {
     companion object {
         fun fromJson(j: JSONObject): Trade {
@@ -58,7 +59,7 @@ data class Trade(
                 j.optDouble("profit"), calculatedProgress, e.toFloat(), j.optInt("digits", 2).coerceIn(0, 8),
                 phase, j.optBoolean("show_entry", phase == "active"),
                 j.optString("sl_label", "SL"), j.optString("tp_label", "TP de señal"), gap, stopPips,
-                beTrigger, cruiseFloor,
+                beTrigger, cruiseFloor, j.optString("profit_trend", "steady"),
             )
         }
     }
@@ -84,7 +85,29 @@ data class Trade(
     fun marketText(): String = if (phase == "cruise") {
         "Precio ${formatPrice(market)} · ${"%.1f".format(java.util.Locale.US, gapPips)} pips del piso"
     } else "Precio ${formatPrice(market)} · ${progress}% del recorrido"
+
+    fun profitTrendArrow(): String = when (profitTrend) {
+        "up" -> "↑"
+        "down" -> "↓"
+        else -> "→"
+    }
+
+    fun profitTrendDescription(): String = when (profitTrend) {
+        "up" -> "P/L subiendo"
+        "down" -> "P/L bajando"
+        else -> "P/L estable"
+    }
 }
 
 fun Double.priceText(): String = if (this == 0.0) "—" else String.format(java.util.Locale.US, "%.2f", this)
 fun Double.moneyText(): String = String.format(java.util.Locale.US, "%+.2f", this)
+fun Double.moneyWithCurrency(currency: String): String {
+    val amount = moneyText()
+    return when (currency.uppercase(java.util.Locale.US)) {
+        "USD" -> "\$$amount"
+        "EUR" -> "€$amount"
+        "GBP" -> "£$amount"
+        "JPY" -> "¥$amount"
+        else -> "$amount $currency"
+    }
+}

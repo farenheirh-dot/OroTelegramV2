@@ -4,10 +4,12 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 
 ## Qué incluye
 
-- Widget de inicio, pantalla de operaciones en la app y notificación persistente para probar la pantalla bloqueada.
+- Widgets de inicio horizontal y cuadrado, pantalla de operaciones en la app y notificación persistente.
 - Operaciones abiertas y pendientes con cotización, beneficio flotante, símbolo, lote y fase de protección de la estrategia.
 - Tras BE +3, conserva el TP original como referencia y oculta el precio de entrada. Al activar Crucero con piso +90, cambia a un medidor dinámico mercado–piso y muestra los pips de distancia.
-- Punto verde junto a MT5 cuando el PC responde; rojo si se pierde la conexión.
+- Estado en vivo, sin conexión o con datos desactualizados; signo y flecha indican dirección del P/L sin depender solo del color.
+- Personalización del fondo de los dos widgets con vista previa en la app y texto que cambia automáticamente entre claro y oscuro para mantener contraste.
+- Notificación compacta y expandida, con fase, P/L, precio y piso de protección; configurada para mostrar el contenido en la pantalla bloqueada cuando HiOS lo permite.
 - Actualización cada 3 segundos mientras el seguimiento permanece activo.
 - Servicio foreground con reinicio solicitado al sistema si Android detiene el proceso.
 - Actualizaciones manuales desde GitHub Releases, con verificación SHA-256 e instalación confirmada por Android.
@@ -30,9 +32,10 @@ Se requiere Python 3 de 64 bits. MT5 debe estar instalado y abierto en el PC.
 1. Instala el APK adjunto a la Release más reciente de OroTelegramV2.
 2. En la app, pega la dirección `https://....trycloudflare.com` y el token mostrado por OroTelegramV2; pulsa **Conectar · cada 3 s**.
 3. Acepta las notificaciones y permite que OroTradeWidget se muestre en la pantalla bloqueada.
-4. Para el widget de inicio, mantén pulsada la pantalla, abre **Widgets** y añade OroTradeWidget.
-5. En HiOS, deja OroTradeWidget sin restricciones de batería.
-6. Para actualizar, pulsa **Buscar actualización** y confirma la instalación cuando Android lo solicite.
+4. Mantén pulsada la pantalla de inicio, abre **Widgets** y añade **OroTradeWidget · Cuadrado** o **OroTradeWidget · Horizontal**.
+5. En la app, pulsa **Personalizar widgets**, prueba los fondos y pulsa **Aplicar** para actualizar ambos formatos.
+6. En HiOS, permite mostrar contenido de notificaciones en la pantalla bloqueada y deja OroTradeWidget sin restricciones de batería.
+7. La versión instalada aparece al final de la pantalla principal. Para actualizar, pulsa **Buscar actualización** y confirma la instalación cuando Android lo solicite.
 
 El celular puede estar en datos móviles o en otra Wi-Fi. El PC, MT5 y OroTelegramV2 deben permanecer activos y con Internet.
 

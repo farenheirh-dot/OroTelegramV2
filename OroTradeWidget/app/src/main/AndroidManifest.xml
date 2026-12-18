@@ -38,5 +38,11 @@
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/trade_widget_info" />
         </receiver>
+        <receiver android:name=".SquareTradeWidgetProvider" android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/trade_widget_square_info" />
+        </receiver>
     </application>
 </manifest>

@@ -1,15 +1,120 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="8dp" android:background="#15121E">
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
-        <TextView android:id="@+id/notif_connection_dot" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="●" android:textColor="#F05454" android:textSize="11sp" android:layout_marginEnd="5dp" />
-        <TextView android:id="@+id/notif_title" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="MT5 · Conectando" android:textColor="#F5F1FF" android:textStyle="bold" android:textSize="14sp" />
-        <TextView android:id="@+id/notif_profit" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="—" android:textColor="#49E3A0" android:textStyle="bold" android:textSize="14sp" />
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="@drawable/notification_bg"
+    android:paddingStart="8dp"
+    android:paddingEnd="8dp"
+    android:paddingTop="5dp"
+    android:paddingBottom="5dp">
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+        <TextView
+            android:id="@+id/notif_connection_dot"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="5dp"
+            android:text="●"
+            android:textSize="11sp" />
+        <TextView
+            android:id="@+id/notif_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="XAUUSD · BUY"
+            android:textColor="#F1F6F2"
+            android:textStyle="bold"
+            android:textSize="15sp" />
+        <TextView
+            android:id="@+id/notif_phase"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:text="CRUCERO"
+            android:textColor="#D8B875"
+            android:textSize="11sp"
+            android:textStyle="bold" />
     </LinearLayout>
-    <TextView android:id="@+id/notif_subtitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="3dp" android:text="Esperando cotización" android:textColor="#B4ADC3" android:textSize="12sp" />
-    <ImageView android:id="@+id/notif_line" android:layout_width="match_parent" android:layout_height="18dp" android:layout_marginTop="7dp" android:scaleType="fitXY" android:contentDescription="Precio entre SL y TP" />
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
-        <TextView android:id="@+id/notif_sl" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="SL —" android:textColor="#F28EA5" android:textSize="10sp" />
-        <TextView android:id="@+id/notif_entry" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:gravity="center" android:text="Entrada —" android:textColor="#E9D58E" android:textSize="10sp" />
-        <TextView android:id="@+id/notif_tp" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:gravity="right" android:text="TP —" android:textColor="#49E3A0" android:textSize="10sp" />
+    <TextView
+        android:id="@+id/notif_subtitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:text="EN VIVO · 0.03 lotes"
+        android:textColor="#AEB9B5"
+        android:textSize="11sp" />
+    <TextView
+        android:id="@+id/notif_profit"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="3dp"
+        android:text="+$24.80 ↑"
+        android:textColor="#58E0A1"
+        android:textSize="27sp"
+        android:textStyle="bold" />
+    <TextView
+        android:id="@+id/notif_gap"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="25.0 pips sobre el piso"
+        android:textColor="#E5EBE8"
+        android:textSize="12sp" />
+    <ImageView
+        android:id="@+id/notif_line"
+        android:layout_width="match_parent"
+        android:layout_height="18dp"
+        android:layout_marginTop="4dp"
+        android:scaleType="fitXY"
+        android:contentDescription="Precio actual en relación con el stop y el objetivo" />
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:orientation="horizontal">
+        <TextView
+            android:id="@+id/notif_sl"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Piso SL +90 pips"
+            android:textColor="#D8B875"
+            android:textSize="10sp" />
+        <TextView
+            android:id="@+id/notif_market"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="end"
+            android:text="Precio 2,354.42"
+            android:textColor="#AEB9B5"
+            android:textSize="10sp" />
+    </LinearLayout>
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="1dp"
+        android:orientation="horizontal">
+        <TextView
+            android:id="@+id/notif_entry"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Entrada —"
+            android:textColor="#E9D58E"
+            android:textSize="10sp" />
+        <TextView
+            android:id="@+id/notif_tp"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="end"
+            android:text="TP —"
+            android:textColor="#49E3A0"
+            android:textSize="10sp" />
     </LinearLayout>
 </LinearLayout>

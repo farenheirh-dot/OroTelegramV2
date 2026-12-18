@@ -7,7 +7,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 
 object TradeLineRenderer {
-    fun render(context: Context, trade: Trade): Bitmap {
+    fun render(context: Context, trade: Trade, backgroundColor: Int? = null): Bitmap {
         val density = context.resources.displayMetrics.density
         val width = (320 * density).toInt().coerceAtLeast(320)
         val height = (24 * density).toInt().coerceAtLeast(24)
@@ -18,10 +18,15 @@ object TradeLineRenderer {
         val pad = 5 * density
         val radius = 4 * density
         val bar = RectF(pad, y - radius, width - pad, y + radius)
-        p.color = 0xFF302A40.toInt()
+        val palette = backgroundColor?.let(WidgetAppearance::palette)
+        p.color = palette?.track ?: 0xFF302A40.toInt()
         canvas.drawRoundRect(bar, radius, radius, p)
         val span = width - 2 * pad
-        val color = if (trade.profit >= 0) 0xFF49E3A0.toInt() else 0xFFFF7894.toInt()
+        val color = if (trade.profit >= 0) {
+            palette?.positive ?: 0xFF49E3A0.toInt()
+        } else {
+            palette?.negative ?: 0xFFFF7894.toInt()
+        }
         val marketX: Float
         if (trade.phase == "cruise") {
             val floorX = pad
@@ -42,14 +47,18 @@ object TradeLineRenderer {
                 radius,
                 p,
             )
-            p.color = 0xFFF28EA5.toInt()
+            p.color = palette?.negative ?: 0xFFF28EA5.toInt()
             p.strokeWidth = 2 * density
             canvas.drawLine(stopX, y - 9 * density, stopX, y + 9 * density, p)
-            p.color = if (trade.phase == "protected") 0xFF49E3A0.toInt() else 0xFFFFD166.toInt()
+            p.color = if (trade.phase == "protected") {
+                palette?.positive ?: 0xFF49E3A0.toInt()
+            } else {
+                palette?.accent ?: 0xFFFFD166.toInt()
+            }
             canvas.drawLine(targetX, y - 9 * density, targetX, y + 9 * density, p)
             if (trade.showEntry) {
                 val entryX = pad + span * trade.entryProgress.coerceIn(0f, 1f)
-                p.color = 0xFFE9D58E.toInt()
+                p.color = palette?.accent ?: 0xFFE9D58E.toInt()
                 p.strokeWidth = 2 * density
                 canvas.drawLine(entryX, y - 9 * density, entryX, y + 9 * density, p)
             }
