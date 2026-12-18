@@ -81,6 +81,7 @@ from trade_history import TradeHistory, format_history_timestamp
 from diagnostics import log_event
 from visionarios import (
     PIPS_PER_PRICE_UNIT, VisionariosTradeManager, parse_visionarios_signal,
+    price_delta_for_pips,
     parse_target_update, uses_visionarios_strategy,
 )
 
@@ -753,6 +754,8 @@ class TelegramMonitor:
                 tp = float(leg.get("tp") or 0)
                 favorable = ((market - entry) if side == "BUY" else (entry - market)) * PIPS_PER_PRICE_UNIT
                 stop_pips = ((sl - entry) if side == "BUY" else (entry - sl)) * PIPS_PER_PRICE_UNIT
+                be_trigger = entry + price_delta_for_pips(45) * (1 if side == "BUY" else -1)
+                cruise_floor = entry + price_delta_for_pips(90) * (1 if side == "BUY" else -1)
                 if bool(leg.get("cruise")) and stop_pips >= 89.5:
                     phase = "cruise"
                 elif bool(leg.get("be_done")):
@@ -767,12 +770,14 @@ class TelegramMonitor:
                     "stage": str(leg.get("stage") or "initial"), "status": status,
                     "volume": float(leg.get("volume") or 0.01),
                     "entry": entry, "sl": sl, "tp": tp if phase != "cruise" else 0,
+                    "be_trigger": be_trigger,
                     "market": market, "profit": float(leg.get("profit") or 0),
                     "digits": int(leg.get("digits") or session.get("digits") or 2),
                     "phase": phase, "show_entry": phase == "active",
                     "sl_label": "Piso dinámico +90" if phase == "cruise" else "BE +3" if phase == "protected" else "SL",
                     "tp_label": "TP de señal" if phase != "cruise" else "",
                     "pips": favorable, "stop_pips": stop_pips,
+                    "be_trigger": be_trigger, "cruise_floor": cruise_floor,
                     "gap_pips": max(0.0, favorable - stop_pips),
                     "progress": 50,
                 })
