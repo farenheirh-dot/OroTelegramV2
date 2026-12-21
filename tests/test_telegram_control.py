@@ -85,6 +85,58 @@ class TelegramControlBotTests(unittest.TestCase):
 
 
 class TelegramControlFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_entry_pips_panel_shows_value_and_supported_command(self):
+        bot = TelegramControlBot(
+            token="12345:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO",
+            dispatch=lambda _action, _data: None,
+            on_status=lambda _status: None,
+            on_paired=lambda _token, _user_id: None,
+            authorized_user_id=123,
+        )
+        bot._dispatch = AsyncMock(return_value={
+            "ok": True, "max_immediate_entry_pips": 10.5,
+        })
+        bot._send_message = AsyncMock()
+
+        await bot._show_entry_pips(123)
+
+        text, keyboard = bot._send_message.call_args.args[1:]
+        self.assertIn("10.5 pips", text)
+        self.assertIn("/entry_pips 10.5", text)
+        self.assertEqual(
+            keyboard["inline_keyboard"][0][0]["callback_data"],
+            "entry_pips:set:10.0",
+        )
+        self.assertEqual(
+            keyboard["inline_keyboard"][0][1]["callback_data"],
+            "entry_pips:set:11.0",
+        )
+
+    async def test_entry_pips_command_persists_requested_value(self):
+        bot = TelegramControlBot(
+            token="12345:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO",
+            dispatch=lambda _action, _data: None,
+            on_status=lambda _status: None,
+            on_paired=lambda _token, _user_id: None,
+            authorized_user_id=123,
+        )
+        bot._dispatch = AsyncMock(side_effect=[
+            {"ok": True, "text": "Máximo actualizado a 14.0 pips."},
+            {"ok": True, "max_immediate_entry_pips": 14.0},
+        ])
+        bot._send_message = AsyncMock()
+
+        await bot._handle_message({
+            "chat": {"id": 123, "type": "private"},
+            "from": {"id": 123},
+            "text": "/entry_pips 14",
+        })
+
+        bot._dispatch.assert_any_await(
+            "set_entry_pips", {"value": "14"},
+        )
+        self.assertIn("Máximo actualizado", bot._send_message.await_args.args[1])
+
     async def test_cruise_mode_panel_shows_persistent_setting_and_toggle_action(self):
         bot = TelegramControlBot(
             token="12345:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO",

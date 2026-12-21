@@ -6,7 +6,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
-from visionarios import VisionariosTradeManager, cruise_action_at_100
+from visionarios import (
+    VisionariosTradeManager,
+    cruise_action_at_100,
+    entry_action,
+    pending_expired,
+)
 
 
 class CruiseModeTests(unittest.TestCase):
@@ -30,9 +35,52 @@ class CruiseModeTests(unittest.TestCase):
                 self.assertFalse(manager.set_cruise_enabled(False))
                 self.assertEqual(
                     json.loads(settings_file.read_text(encoding="utf-8")),
-                    {"cruise_enabled": False},
+                    {
+                        "cruise_enabled": False,
+                        "max_immediate_entry_pips": 9.0,
+                    },
                 )
                 self.assertTrue(manager.set_cruise_enabled(True))
+
+    def test_immediate_entry_limit_persists_and_preserves_cruise_setting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_file = Path(directory) / "visionarios_settings.json"
+            manager = VisionariosTradeManager.__new__(VisionariosTradeManager)
+            manager.lock = threading.RLock()
+            manager.cruise_enabled = False
+            manager.max_immediate_entry_pips = 9.0
+            with patch("visionarios.CRUISE_SETTINGS_FILE", settings_file):
+                self.assertEqual(
+                    manager.set_max_immediate_entry_pips("10,5"), 10.5,
+                )
+                settings = json.loads(settings_file.read_text(encoding="utf-8"))
+                self.assertEqual(settings["max_immediate_entry_pips"], 10.5)
+                self.assertFalse(settings["cruise_enabled"])
+                with self.assertRaises(ValueError):
+                    manager.set_max_immediate_entry_pips(15.1)
+                with self.assertRaises(ValueError):
+                    manager.set_max_immediate_entry_pips(10.55)
+                self.assertEqual(manager.max_immediate_entry_pips, 10.5)
+
+    def test_entry_action_uses_configured_threshold_and_original_signal_price(self):
+        self.assertEqual(
+            entry_action("BUY", 2000, 2001.05, 10.5)["kind"], "market",
+        )
+        pending = entry_action("BUY", 2000, 2001.06, 10.5)
+        self.assertEqual(pending["kind"], "limit")
+        self.assertEqual(pending["price"], 2000)
+        self.assertNotIn("market_relative", pending)
+        self.assertEqual(
+            entry_action("SELL", 2000, 1998.5, 15)["kind"], "market",
+        )
+        self.assertEqual(
+            entry_action("SELL", 2000, 1998.49, 15)["price"], 2000,
+        )
+
+    def test_pending_expiration_remains_40_favorable_pips(self):
+        self.assertTrue(pending_expired("BUY", 2000, 2004))
+        self.assertTrue(pending_expired("SELL", 2000, 1996))
+        self.assertFalse(pending_expired("BUY", 2000, 2003.99))
 
     def test_disabled_cruise_uses_signal_tp_only_at_100_pips_or_more(self):
         self.assertEqual(cruise_action_at_100(True, 80), "cruise")

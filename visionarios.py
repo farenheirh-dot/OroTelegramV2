@@ -29,6 +29,7 @@ except ImportError:
 VISIONARIOS_GROUP_NAMES = ("VISIONARIOS VIP", "PRUEBA ALERTAS")
 PIPS_PER_PRICE_UNIT = 10.0
 CRUISE_SETTINGS_FILE = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2" / "visionarios_settings.json"
+DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS = 9.0
 
 
 def normalize_group_name(name: str | None) -> str:
@@ -139,7 +140,7 @@ def price_delta_for_pips(pips: float) -> float:
 
 def entry_action(
     direction: str, signal_entry: float, quote: float,
-    minimum_improvement: float | None = None,
+    maximum_immediate_pips: float = DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS,
 ) -> dict:
     """Return the decided entry action without placing any MT5 order."""
     side = str(direction).upper()
@@ -151,17 +152,15 @@ def entry_action(
     if progressed <= 0:
         return {"kind": "market", "reason": "mejor_precio"}
     pips = round(progressed * PIPS_PER_PRICE_UNIT, 8)
-    if pips <= 9:
-        return {"kind": "market", "reason": "dentro_de_9_pips", "pips": pips}
-    if pips <= 15:
-        improvement = max(price_delta_for_pips(1), float(minimum_improvement or 0))
-        limit_price = float(quote) - improvement if side == "BUY" else float(quote) + improvement
+    if pips <= float(maximum_immediate_pips):
         return {
-            "kind": "limit", "price": limit_price,
-            "reason": "entre_7_y_15_pips", "pips": pips,
-            "market_relative": True, "improvement_distance": improvement,
+            "kind": "market", "reason": "dentro_del_maximo_inmediato",
+            "pips": pips,
         }
-    return {"kind": "limit", "price": float(signal_entry), "reason": "mas_de_15_pips", "pips": pips}
+    return {
+        "kind": "limit", "price": float(signal_entry),
+        "reason": "supera_el_maximo_inmediato", "pips": pips,
+    }
 
 
 def pending_expired(direction: str, reference_price: float, quote: float) -> bool:
@@ -207,17 +206,55 @@ class VisionariosTradeManager:
         self.lock = threading.RLock()
         self.path = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2" / "visionarios_state.json"
         self.sessions = self._load()
-        self.cruise_enabled = self._load_cruise_enabled()
+        settings = self._load_settings()
+        self.cruise_enabled = settings["cruise_enabled"]
+        self.max_immediate_entry_pips = settings["max_immediate_entry_pips"]
 
     @staticmethod
-    def _load_cruise_enabled() -> bool:
+    def _load_settings() -> dict:
         try:
             settings = json.loads(CRUISE_SETTINGS_FILE.read_text(encoding="utf-8"))
             if isinstance(settings, dict):
-                return bool(settings.get("cruise_enabled", True))
+                try:
+                    maximum = float(settings.get(
+                        "max_immediate_entry_pips",
+                        DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS,
+                    ))
+                    if (not math.isfinite(maximum) or maximum < 0
+                            or maximum > 15
+                            or abs(maximum * 10 - round(maximum * 10)) > 1e-8):
+                        maximum = DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS
+                except (TypeError, ValueError):
+                    maximum = DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS
+                return {
+                    "cruise_enabled": bool(settings.get("cruise_enabled", True)),
+                    "max_immediate_entry_pips": round(maximum, 1),
+                }
         except (OSError, ValueError, TypeError):
             pass
-        return True
+        return {
+            "cruise_enabled": True,
+            "max_immediate_entry_pips": DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS,
+        }
+
+    @staticmethod
+    def _load_cruise_enabled() -> bool:
+        return VisionariosTradeManager._load_settings()["cruise_enabled"]
+
+    def _save_settings(self, **updates) -> None:
+        settings = self._load_settings()
+        settings["cruise_enabled"] = getattr(
+            self, "cruise_enabled", settings["cruise_enabled"],
+        )
+        settings["max_immediate_entry_pips"] = getattr(
+            self, "max_immediate_entry_pips",
+            settings["max_immediate_entry_pips"],
+        )
+        settings.update(updates)
+        CRUISE_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary = CRUISE_SETTINGS_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(settings), encoding="utf-8")
+        temporary.replace(CRUISE_SETTINGS_FILE)
 
     def set_cruise_enabled(self, enabled: bool) -> bool:
         enabled = bool(enabled)
@@ -225,16 +262,32 @@ class VisionariosTradeManager:
             previous = self.cruise_enabled
             self.cruise_enabled = enabled
             try:
-                CRUISE_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-                temporary = CRUISE_SETTINGS_FILE.with_suffix(".tmp")
-                temporary.write_text(
-                    json.dumps({"cruise_enabled": enabled}), encoding="utf-8",
-                )
-                temporary.replace(CRUISE_SETTINGS_FILE)
+                self._save_settings(cruise_enabled=enabled)
             except OSError:
                 self.cruise_enabled = previous
                 raise
         return self.cruise_enabled
+
+    def set_max_immediate_entry_pips(self, value) -> float:
+        try:
+            maximum = float(str(value).strip().replace(",", "."))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Ingresa un máximo válido entre 0 y 15 pips.") from exc
+        if (not math.isfinite(maximum) or maximum < 0 or maximum > 15
+                or abs(maximum * 10 - round(maximum * 10)) > 1e-8):
+            raise ValueError(
+                "El máximo debe estar entre 0 y 15 pips y usar como máximo un decimal."
+            )
+        maximum = round(maximum, 1)
+        with self.lock:
+            previous = self.max_immediate_entry_pips
+            self.max_immediate_entry_pips = maximum
+            try:
+                self._save_settings(max_immediate_entry_pips=maximum)
+            except OSError:
+                self.max_immediate_entry_pips = previous
+                raise
+        return maximum
 
     def _load(self):
         try:
@@ -332,17 +385,6 @@ class VisionariosTradeManager:
             return mt5.ORDER_TYPE_BUY_LIMIT if price <= market else mt5.ORDER_TYPE_BUY_STOP
         return mt5.ORDER_TYPE_SELL_LIMIT if price >= market else mt5.ORDER_TYPE_SELL_STOP
 
-    @staticmethod
-    def _minimum_entry_improvement(info):
-        """Broker stop distance plus one tradable tick, expressed as price distance."""
-        point = float(info.point or 0.01)
-        tick_size = float(getattr(info, "trade_tick_size", 0) or point)
-        stop_distance = float(getattr(info, "trade_stops_level", 0) or 0) * point
-        requested = price_delta_for_pips(1)
-        required = max(requested, stop_distance + tick_size)
-        ticks = math.ceil(required / tick_size - 1e-10)
-        return ticks * tick_size
-
     def _volume_check(self, volume, info):
         step = float(info.volume_step or .01)
         if volume < float(info.volume_min or .01) or volume > float(info.volume_max or 0):
@@ -350,8 +392,7 @@ class VisionariosTradeManager:
         if abs(round(volume / step) * step - volume) > 1e-8:
             raise RuntimeError("El lote no coincide con el paso permitido por MT5.")
 
-    def _send_entry(self, session, leg, symbol, volume, pending_price=None,
-                    market_relative_pending=False):
+    def _send_entry(self, session, leg, symbol, volume, pending_price=None):
         account, info = self._demo(symbol, session.get("account_login"), session.get("account_server"))
         self._volume_check(volume, info)
         side = session["side"]
@@ -360,27 +401,8 @@ class VisionariosTradeManager:
             raise RuntimeError("Sin cotización actual.")
         ask_bid = (float(tick.bid), float(tick.ask))
         is_buy = side == "BUY"
-        if pending_price is not None and market_relative_pending:
-            improvement = self._minimum_entry_improvement(info)
-            market_price = ask_bid[1] if is_buy else ask_bid[0]
-            raw_price = market_price - improvement if is_buy else market_price + improvement
-            tick_size = float(getattr(info, "trade_tick_size", 0) or info.point or 0.01)
-            tick_count = (math.floor(raw_price / tick_size + 1e-10) if is_buy
-                          else math.ceil(raw_price / tick_size - 1e-10))
-            safe_price = round(tick_count * tick_size, int(info.digits))
-            # Keep the initially chosen limit fixed when the market moves away;
-            # only push it farther away if a fresh quote makes it too close.
-            pending_price = (min(float(pending_price), safe_price) if is_buy
-                             else max(float(pending_price), safe_price))
-            decision_key = ("reentry_decision" if str(leg.get("stage", "initial")) == "reentry"
-                            else "initial_decision")
-            decision = session.get(decision_key)
-            if isinstance(decision, dict):
-                decision["price"] = pending_price
-                decision["improvement_distance"] = improvement
-                decision["broker_min_distance"] = float(info.trade_stops_level or 0) * float(info.point or 0)
-            if str(leg.get("stage", "initial")) == "initial":
-                session["pending_ref"] = pending_price
+        if pending_price is not None and str(leg.get("stage", "initial")) == "initial":
+            session["pending_ref"] = float(pending_price)
         tag = hashlib.blake2s(
             f"{session['chat_id']}:{session['message_id']}:{leg.get('stage', 'initial')}:{leg['tp_index']}".encode(),
             digest_size=4,
@@ -712,16 +734,18 @@ class VisionariosTradeManager:
                 targets = []
             else:
                 targets = list(signal["tp"])
-            _account, info = self._demo(symbol)
+            _account, _info = self._demo(symbol)
             tick = mt5.symbol_info_tick(symbol)
             if tick is None:
                 raise RuntimeError("No hay cotización de MT5.")
             quote = float(tick.ask if side == "BUY" else tick.bid)
-            minimum_improvement = self._minimum_entry_improvement(info)
-            decision = entry_action(side, entry, quote, minimum_improvement)
+            decision = entry_action(
+                side, entry, quote, self.max_immediate_entry_pips,
+            )
             has_reentry = signal.get("reentry") is not None and signal.get("reentry_sl") is not None
             reentry_decision = (entry_action(
-                side, float(signal["reentry"]), quote, minimum_improvement,
+                side, float(signal["reentry"]), quote,
+                self.max_immediate_entry_pips,
             )
                                 if has_reentry else None)
             log_event(
@@ -773,22 +797,19 @@ class VisionariosTradeManager:
                 if winner == "reentry":
                     for leg in reentry_legs:
                         self._send_entry(session, leg, symbol, float(volume),
-                                         reentry_decision.get("price") if reentry_decision["kind"] == "limit" else None,
-                                         market_relative_pending=bool(reentry_decision.get("market_relative")))
+                                         reentry_decision.get("price") if reentry_decision["kind"] == "limit" else None)
                         session["reentry_orders"].append(leg)
                         self._save()
                 else:
                     for leg in initial_legs:
                         self._send_entry(session, leg, symbol, float(volume),
-                                         decision.get("price") if decision["kind"] == "limit" else None,
-                                         market_relative_pending=bool(decision.get("market_relative")))
+                                         decision.get("price") if decision["kind"] == "limit" else None)
                         session["initial"].append(leg)
                         self._save()
                     if race_active:
                         for leg in reentry_legs:
                             self._send_entry(session, leg, symbol, float(volume),
-                                             reentry_decision.get("price"),
-                                             market_relative_pending=bool(reentry_decision.get("market_relative")))
+                                             reentry_decision.get("price"))
                             session["reentry_orders"].append(leg)
                             self._save()
             except Exception:
@@ -1924,7 +1945,7 @@ class VisionariosTradeManager:
                 if was_terminal and (session.get("close_notified") or session.get("final_cause")):
                     continue
                 try:
-                    _account, symbol_info = self._demo(
+                    _account, _symbol_info = self._demo(
                         session["symbol"], session.get("account_login"),
                         session.get("account_server"),
                     )
@@ -2019,7 +2040,7 @@ class VisionariosTradeManager:
                         decision = entry_action(
                             session["side"], float(session["reentry"]),
                             float(quote[1] if session["side"] == "BUY" else quote[0]),
-                            self._minimum_entry_improvement(symbol_info),
+                            self.max_immediate_entry_pips,
                         )
                         reentry_legs = self._make_legs(
                             "reentry", session["reentry_sl"], reentry_targets,
@@ -2028,11 +2049,8 @@ class VisionariosTradeManager:
                             self._send_entry(
                                 session, leg, session["symbol"], float(session["volume"]),
                                 decision.get("price") if decision["kind"] == "limit" else None,
-                                market_relative_pending=bool(decision.get("market_relative")),
                             )
                             session["reentry_orders"].append(leg)
-                        if decision.get("market_relative") and reentry_legs:
-                            decision["price"] = reentry_legs[0].get("pending_price")
                         session["waiting_reentry"] = False
                         session["status"] = "reentry_pending" if decision["kind"] == "limit" else "reentry_open"
                         session["reentry_decision"] = decision

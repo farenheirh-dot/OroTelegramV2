@@ -671,6 +671,10 @@ class TelegramMonitor:
             value=(self.visionarios_manager.cruise_enabled
                    if self.visionarios_manager else True),
         )
+        self.max_immediate_entry_pips_var = tk.StringVar(
+            value=(f"{self.visionarios_manager.max_immediate_entry_pips:.1f}"
+                   if self.visionarios_manager else "9.0"),
+        )
         self.trade_history = TradeHistory()
         self.mobile_httpd = None
         self.mobile_tunnel = None
@@ -1129,6 +1133,31 @@ class TelegramMonitor:
             state="normal" if self.visionarios_manager else "disabled",
         )
         self.visionarios_cruise_toggle.pack(side="left", anchor="w")
+        entry_pips_controls = tk.Frame(controls_card, bg="#18212a")
+        entry_pips_controls.pack(fill="x", pady=(1, 5))
+        tk.Label(
+            entry_pips_controls, text="MÁX. PIPS ENTRADA INMEDIATA",
+            bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7, "bold"),
+        ).pack(side="left", padx=(2, 6))
+        self.max_immediate_entry_pips_spinbox = tk.Spinbox(
+            entry_pips_controls, from_=0, to=15, increment=0.1,
+            textvariable=self.max_immediate_entry_pips_var,
+            format="%.1f", width=5, justify="center",
+            bg="#111820", fg="#e8edf2", insertbackground="white",
+            buttonbackground="#344454", relief="flat",
+            font=("Segoe UI", 8),
+            state="normal" if self.visionarios_manager else "disabled",
+        )
+        self.max_immediate_entry_pips_spinbox.pack(side="left", ipady=2)
+        self.max_immediate_entry_pips_button = tk.Button(
+            entry_pips_controls, text="APLICAR",
+            command=self._save_max_immediate_entry_pips,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8, pady=3,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+            state="normal" if self.visionarios_manager else "disabled",
+        )
+        self.max_immediate_entry_pips_button.pack(side="left", padx=(5, 0))
         mode_controls = tk.Frame(controls_card, bg="#18212a")
         mode_controls.pack(fill="x", pady=(0, 5))
         self.scheduled_signals_button = tk.Button(
@@ -1490,6 +1519,32 @@ class TelegramMonitor:
             "trade_status",
             f"MODO CRUCERO {'ACTIVADO' if enabled else 'DESACTIVADO'} · "
             "la opción se aplicará cuando cada operación alcance +100 pips.",
+        ))
+
+    def _save_max_immediate_entry_pips(self) -> None:
+        if not self.visionarios_manager:
+            return
+        try:
+            value = self.visionarios_manager.set_max_immediate_entry_pips(
+                self.max_immediate_entry_pips_var.get(),
+            )
+        except ValueError as exc:
+            value = self.visionarios_manager.max_immediate_entry_pips
+            self.max_immediate_entry_pips_var.set(f"{value:.1f}")
+            self.events.put(("trade_status", str(exc)))
+            return
+        except OSError as exc:
+            value = self.visionarios_manager.max_immediate_entry_pips
+            self.max_immediate_entry_pips_var.set(f"{value:.1f}")
+            self.events.put((
+                "trade_status", f"No pude guardar el máximo de entrada inmediata: {exc}",
+            ))
+            return
+        self.max_immediate_entry_pips_var.set(f"{value:.1f}")
+        self.events.put((
+            "trade_status",
+            f"Máximo de entrada inmediata actualizado a {value:.1f} pips. "
+            "Se aplicará a las próximas decisiones de entrada.",
         ))
 
     @staticmethod
@@ -1918,6 +1973,7 @@ class TelegramMonitor:
                 f"Grupos seleccionados: {groups}\n"
                 f"Copia DEMO: {'armada' if self.copy_armed else 'pausada'}\n"
                 f"Modo Crucero: {'activado' if self.visionarios_manager and self.visionarios_manager.cruise_enabled else 'desactivado'}\n"
+                f"Máximo entrada inmediata: {self.visionarios_manager.max_immediate_entry_pips if self.visionarios_manager else 9.0:.1f} pips\n"
                 f"Símbolo/lote: {self.trade_symbol_var.get()} / {self.trade_volume_var.get()}\n"
                 f"Operación: {operation}"
             )}
@@ -1943,6 +1999,32 @@ class TelegramMonitor:
                     f"Modo Crucero {'activado' if enabled else 'desactivado'}. "
                     "La opción se aplicará cuando cada operación alcance +100 pips."
                 ),
+            }
+        if action == "entry_pips_state":
+            if not self.visionarios_manager:
+                return {"ok": False, "text": "Gestor de señales no disponible."}
+            maximum = self.visionarios_manager.max_immediate_entry_pips
+            return {
+                "ok": True, "max_immediate_entry_pips": maximum,
+                "text": f"Máximo de entrada inmediata: {maximum:.1f} pips.",
+            }
+        if action == "set_entry_pips":
+            if not self.visionarios_manager:
+                return {"ok": False, "text": "Gestor de señales no disponible."}
+            try:
+                maximum = self.visionarios_manager.set_max_immediate_entry_pips(
+                    data.get("value"),
+                )
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "max_immediate_entry_pips": self.visionarios_manager.max_immediate_entry_pips,
+                    "text": str(exc),
+                }
+            self.max_immediate_entry_pips_var.set(f"{maximum:.1f}")
+            return {
+                "ok": True, "max_immediate_entry_pips": maximum,
+                "text": f"Máximo de entrada inmediata actualizado a {maximum:.1f} pips.",
             }
         if action == "trade_details":
             return {"text": self.visionarios_manager.active_summary()

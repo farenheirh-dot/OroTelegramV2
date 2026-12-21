@@ -242,6 +242,14 @@ class TelegramControlBot:
             await self._send_menu(chat_id)
         elif name == "/status":
             await self._show_status(chat_id)
+        elif name == "/entry_pips":
+            if argument:
+                result = await self._dispatch(
+                    "set_entry_pips", {"value": argument},
+                )
+                await self._show_entry_pips(chat_id, self._result_text(result))
+            else:
+                await self._show_entry_pips(chat_id)
         elif name == "/history":
             await self._show_history(chat_id)
         elif name == "/scheduled":
@@ -359,6 +367,14 @@ class TelegramControlBot:
                 "set_cruise_mode", {"enabled": value == "1"},
             )
             await self._show_cruise_mode(chat_id, self._result_text(result))
+        elif data == "entry_pips":
+            await self._show_entry_pips(chat_id)
+        elif data.startswith("entry_pips:set:"):
+            value = data.split(":", 2)[2]
+            result = await self._dispatch(
+                "set_entry_pips", {"value": value},
+            )
+            await self._show_entry_pips(chat_id, self._result_text(result))
         elif data == "trade":
             result = await self._dispatch("trade_details")
             await self._send_message(chat_id, self._result_text(result), self._keyboard([[("Menú", "home")]]))
@@ -751,10 +767,37 @@ class TelegramControlBot:
             [("Grupos", "groups"), ("Señales programadas", "scheduled")],
             [("Copia DEMO", "copy"), ("Operación", "trade")],
             [("Modo Crucero", "cruise_mode")],
+            [("Pips entrada", "entry_pips")],
             [("Resultados", "results"), ("Historial", "history")],
             [("Saldo", "balance"), ("Historial saldo", "balance_history")],
             [("Mensajes recientes", "recent")],
             [("Ayuda", "help")],
+        ])
+        await self._send_message(chat_id, text, keyboard)
+
+    async def _show_entry_pips(self, chat_id: int, notice: str = "") -> None:
+        result = await self._dispatch("entry_pips_state")
+        if not result.get("ok", True) or "max_immediate_entry_pips" not in result:
+            await self._send_message(
+                chat_id, self._result_text(result),
+                self._keyboard([[("Menú", "home")]]),
+            )
+            return
+        maximum = float(result["max_immediate_entry_pips"])
+        down = max(0.0, round(maximum - 0.5, 1))
+        up = min(15.0, round(maximum + 0.5, 1))
+        prefix = f"{notice}\n\n" if notice else ""
+        text = (
+            f"{prefix}Máximo de entrada inmediata: <b>{maximum:.1f} pips</b>.\n"
+            "Hasta ese avance favorable entra a mercado; por encima deja la orden "
+            "pendiente en el precio de señal. Máximo permitido: 15.0 pips.\n\n"
+            "Puedes ajustarlo en pasos de 0.5 aquí o enviar /entry_pips 10.5 "
+            "para indicar un valor con un decimal."
+        )
+        keyboard = self._keyboard([
+            [("−0.5", f"entry_pips:set:{down:.1f}"),
+             ("+0.5", f"entry_pips:set:{up:.1f}")],
+            [("Menú", "home")],
         ])
         await self._send_message(chat_id, text, keyboard)
 
@@ -1041,6 +1084,7 @@ class TelegramControlBot:
             "Comandos disponibles:\n"
             "/menu · abrir módulos\n"
             "/status · consultar estado\n"
+            "/entry_pips 10.5 · máximo de entrada inmediata (0–15)\n"
             "/history · historial de señales\n"
             "/scheduled · señales programadas\n"
             "/balance · consultar saldo de seguimiento\n"
