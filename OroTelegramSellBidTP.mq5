@@ -70,17 +70,36 @@ void CheckPositions()
       // read from Bid-based charts, so this custom rule closes when Bid itself
       // reaches the TP. Keep the original TP set at MT5 as a broker-side fallback.
       if(tick.bid<=target)
-         CloseSellAtBidTarget(ticket,symbol,tick.ask,target,tick.bid);
+         CloseSellAtBidTarget(ticket,symbol,target);
      }
   }
 
 void CloseSellAtBidTarget(const ulong ticket,
                           const string symbol,
-                          const double ask,
-                          const double target,
-                          const double bid)
+                          const double target)
   {
    if(!PositionSelectByTicket(ticket))
+      return;
+
+   if((ulong)PositionGetInteger(POSITION_MAGIC)!=InpOroTelegramMagic ||
+      (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE)!=POSITION_TYPE_SELL)
+      return;
+
+   // OroTelegramV2 clears TP when it hands a SELL position to cruise mode.
+   // Re-read it here because it may have changed after CheckPositions().
+   double currentTarget=PositionGetDouble(POSITION_TP);
+   double point=SymbolInfoDouble(symbol,SYMBOL_POINT);
+   double tolerance=point>0.0 ? point*0.5 : 0.0;
+   if(currentTarget<=0.0 || MathAbs(currentTarget-target)>tolerance)
+     {
+      Print("OroTelegram SELL TP close skipped: target changed before send. ticket=",
+            ticket," old TP=",DoubleToString(target,(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS)),
+            " current TP=",DoubleToString(currentTarget,(int)SymbolInfoInteger(symbol,SYMBOL_DIGITS)));
+      return;
+     }
+
+   MqlTick tick;
+   if(!SymbolInfoTick(symbol,tick) || tick.bid>currentTarget)
       return;
 
    double volume=PositionGetDouble(POSITION_VOLUME);
@@ -94,7 +113,7 @@ void CloseSellAtBidTarget(const ulong ticket,
    request.symbol=symbol;
    request.volume=volume;
    request.type=ORDER_TYPE_BUY;
-   request.price=ask;
+   request.price=tick.ask;
    request.deviation=InpDeviationPoints;
    request.magic=InpOroTelegramMagic;
    request.comment="OTG_BID_TP";
@@ -108,14 +127,14 @@ void CloseSellAtBidTarget(const ulong ticket,
                result.retcode==TRADE_RETCODE_DONE_PARTIAL))
      {
       Print("OroTelegram SELL TP closed by Bid: ticket=",ticket,
-            " symbol=",symbol," Bid=",DoubleToString(bid,digits),
-            " TP=",DoubleToString(target,digits)," retcode=",result.retcode);
+            " symbol=",symbol," Bid=",DoubleToString(tick.bid,digits),
+            " TP=",DoubleToString(currentTarget,digits)," retcode=",result.retcode);
       return;
      }
 
    Print("OroTelegram SELL TP close failed: ticket=",ticket,
-         " symbol=",symbol," Bid=",DoubleToString(bid,digits),
-         " TP=",DoubleToString(target,digits)," retcode=",result.retcode,
+         " symbol=",symbol," Bid=",DoubleToString(tick.bid,digits),
+         " TP=",DoubleToString(currentTarget,digits)," retcode=",result.retcode,
          " error=",GetLastError()," comment=",result.comment);
   }
 
