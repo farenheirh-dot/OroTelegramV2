@@ -10,7 +10,6 @@ import android.view.View
 import android.widget.RemoteViews
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.Locale
 
 class SquareTradeWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
@@ -18,6 +17,10 @@ class SquareTradeWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
+        private const val COMPACT_HEIGHT_DP = 68
+        private const val OFFLINE_HEIGHT_DP = 82
+        private const val ACTIVE_HEIGHT_DP = 212
+
         fun refreshAll(context: Context) {
             val manager = AppWidgetManager.getInstance(context)
             val ids = manager.getAppWidgetIds(
@@ -27,13 +30,6 @@ class SquareTradeWidgetProvider : AppWidgetProvider() {
 
             val backgroundColor = WidgetAppearance.backgroundColor(context)
             val palette = WidgetAppearance.palette(backgroundColor)
-            val background = WidgetAppearance.backgroundBitmap(
-                context,
-                backgroundColor,
-                220,
-                220,
-                22f,
-            )
             val raw = context.getSharedPreferences(MonitorService.PREFS, Context.MODE_PRIVATE)
                 .getString(MonitorService.SNAPSHOT, "")
             val root = try {
@@ -42,118 +38,157 @@ class SquareTradeWidgetProvider : AppWidgetProvider() {
                 JSONObject()
             }
             val trades = root.optJSONArray("trades") ?: JSONArray()
-            val connected = root.optBoolean("ok", false) && WidgetAppearance.isSnapshotFresh(root)
+            val connected = root.optBoolean("ok", false) &&
+                WidgetAppearance.isSnapshotFresh(root)
+            val trade = if (connected && trades.length() > 0) {
+                Trade.fromJson(trades.getJSONObject(0))
+            } else {
+                null
+            }
+            val cardHeight = when {
+                !connected -> OFFLINE_HEIGHT_DP
+                trade == null -> COMPACT_HEIGHT_DP
+                else -> ACTIVE_HEIGHT_DP
+            }
+            val background = WidgetAppearance.backgroundBitmap(
+                context,
+                backgroundColor,
+                220,
+                cardHeight,
+                22f,
+            )
 
             ids.forEach { id ->
                 val views = RemoteViews(context.packageName, R.layout.widget_trade_square)
                 views.setImageViewBitmap(R.id.widget_square_background, background)
+                WidgetAppearance.setBackgroundHeight(
+                    views,
+                    R.id.widget_square_background,
+                    cardHeight,
+                )
                 views.setTextColor(
                     R.id.widget_square_dot,
                     if (connected) palette.positive else palette.negative,
                 )
                 views.setTextColor(R.id.widget_square_symbol, palette.primary)
                 views.setTextColor(R.id.widget_square_more, palette.secondary)
-                views.setTextColor(R.id.widget_square_phase, palette.accent)
-                views.setTextColor(R.id.widget_square_gap, palette.secondary)
-                views.setTextColor(R.id.widget_square_market_label, palette.secondary)
-                views.setTextColor(R.id.widget_square_market, palette.primary)
-                views.setTextColor(R.id.widget_square_floor_label, palette.accent)
-                views.setTextColor(R.id.widget_square_floor, palette.primary)
+                views.setTextColor(
+                    R.id.widget_square_live,
+                    if (connected) palette.positive else palette.negative,
+                )
+                views.setTextColor(R.id.widget_square_phase, palette.secondary)
+                views.setTextColor(R.id.widget_square_profit, palette.primary)
+                views.setTextColor(R.id.widget_square_pips, palette.secondary)
+                views.setTextColor(R.id.widget_square_entry, palette.secondary)
+                views.setTextColor(R.id.widget_square_stop, palette.negative)
+                views.setTextColor(R.id.widget_square_target, palette.accent)
+                views.setTextColor(R.id.widget_square_market, palette.secondary)
 
                 if (!connected) {
-                    views.setTextViewText(R.id.widget_square_symbol, "MT5")
-                    views.setTextViewText(R.id.widget_square_phase, "SIN CONEXIÓN")
-                    views.setTextViewText(R.id.widget_square_profit, "—")
-                    views.setTextColor(R.id.widget_square_profit, palette.secondary)
+                    views.setTextViewText(R.id.widget_square_symbol, "OroTelegram")
+                    views.setTextViewText(R.id.widget_square_more, "")
+                    views.setTextViewText(R.id.widget_square_live, "SIN CONEXIÓN")
                     views.setTextViewText(
-                        R.id.widget_square_gap,
+                        R.id.widget_square_phase,
                         root.optString(
                             "error",
-                            if (root.optBoolean("ok", false)) "Datos desactualizados · abre la app"
-                            else "Revisa la conexión con el PC",
+                            if (root.optBoolean("ok", false)) {
+                                "Datos desactualizados"
+                            } else {
+                                "Revisa la conexión con el PC"
+                            },
                         ),
                     )
-                    views.setTextViewText(R.id.widget_square_market_label, "PRECIO")
-                    views.setTextViewText(R.id.widget_square_market, "—")
-                    views.setTextViewText(R.id.widget_square_floor_label, "PISO SL")
-                    views.setTextViewText(R.id.widget_square_floor, "—")
-                    views.setViewVisibility(R.id.widget_square_line, View.GONE)
-                } else if (trades.length() == 0) {
-                    views.setTextViewText(R.id.widget_square_symbol, "MT5")
-                    views.setTextViewText(R.id.widget_square_phase, "EN VIVO · SIN OPERACIONES")
-                    views.setTextViewText(R.id.widget_square_profit, "—")
-                    views.setTextColor(R.id.widget_square_profit, palette.secondary)
-                    views.setTextViewText(R.id.widget_square_gap, "En espera de una operación")
-                    views.setTextViewText(R.id.widget_square_market_label, "CUENTA")
+                    setOperationDetailsVisible(views, false)
+                } else if (trade == null) {
+                    views.setTextViewText(R.id.widget_square_symbol, "OroTelegram")
+                    views.setTextViewText(R.id.widget_square_more, "")
+                    views.setTextViewText(R.id.widget_square_live, "EN VIVO")
                     views.setTextViewText(
-                        R.id.widget_square_market,
-                        root.optString("account", "—"),
+                        R.id.widget_square_phase,
+                        "Sin operaciones · en espera",
                     )
-                    views.setTextViewText(R.id.widget_square_floor_label, "ESTADO")
-                    views.setTextViewText(R.id.widget_square_floor, "En vivo")
-                    views.setViewVisibility(R.id.widget_square_line, View.GONE)
+                    setOperationDetailsVisible(views, false)
                 } else {
-                    val trade = Trade.fromJson(trades.getJSONObject(0))
                     val more = trades.length() - 1
-                    views.setTextViewText(R.id.widget_square_symbol, trade.symbol)
+                    val currency = root.optString("currency", "USD")
+                    val profitText = trade.profit.moneyWithCurrency(currency)
+                    val pipsText = trade.pipsText()
+                    views.setTextViewText(
+                        R.id.widget_square_symbol,
+                        trade.symbol,
+                    )
                     views.setTextViewText(
                         R.id.widget_square_more,
                         if (more > 0) "+$more" else "",
                     )
+                    views.setTextViewText(R.id.widget_square_live, "EN VIVO")
                     views.setTextViewText(
                         R.id.widget_square_phase,
-                        "${trade.side} · ${trade.phaseText()}",
+                        "${trade.side} · ${trade.phaseText()} · ${trade.volume} lotes",
                     )
+                    views.setTextViewText(R.id.widget_square_profit, profitText)
                     views.setTextColor(
                         R.id.widget_square_profit,
                         if (trade.profit >= 0) palette.positive else palette.negative,
                     )
-                    views.setTextViewText(
-                        R.id.widget_square_profit,
-                        "${trade.profit.moneyWithCurrency(root.optString("currency", "USD"))} ${trade.profitTrendArrow()}",
+                    views.setTextViewText(R.id.widget_square_pips, pipsText)
+                    views.setTextColor(
+                        R.id.widget_square_pips,
+                        if (trade.pips >= 0) palette.positive else palette.negative,
                     )
                     views.setContentDescription(
                         R.id.widget_square_profit,
-                        "${trade.profit.moneyWithCurrency(root.optString("currency", "USD"))}, ${trade.profitTrendDescription()}",
-                    )
-                    val gap = when {
-                        trade.status.equals("PENDING", ignoreCase = true) ->
-                            "TP de señal ${trade.formatPrice(trade.tp)}"
-                        trade.phase == "cruise" -> String.format(
-                            Locale.US,
-                            "%.1f pips sobre el piso",
-                            trade.gapPips,
-                        )
-                        trade.phase == "protected" ->
-                            "TP señal ${trade.formatPrice(trade.tp)}"
-                        else ->
-                            "BE +45 ${trade.formatPrice(trade.beTrigger)}"
-                    }
-                    views.setTextViewText(R.id.widget_square_gap, gap)
-                    views.setTextViewText(
-                        R.id.widget_square_market_label,
-                        "PRECIO",
+                        "$profitText, $pipsText",
                     )
                     views.setTextViewText(
-                        R.id.widget_square_market,
-                        trade.formatPrice(trade.market),
+                        R.id.widget_square_entry,
+                        trade.entryText(),
+                    )
+                    views.setViewVisibility(
+                        R.id.widget_square_entry,
+                        if (trade.showEntry) View.VISIBLE else View.GONE,
                     )
                     views.setTextViewText(
-                        R.id.widget_square_floor_label,
+                        R.id.widget_square_stop,
+                        trade.stopText(),
+                    )
+                    views.setTextColor(
+                        R.id.widget_square_stop,
                         if (trade.phase == "cruise" || trade.phase == "protected") {
-                            "PISO SL +${trade.stopPips.toInt()}p"
+                            palette.positive
                         } else {
-                            "STOP LOSS"
+                            palette.negative
                         },
                     )
                     views.setTextViewText(
-                        R.id.widget_square_floor,
-                        trade.formatPrice(trade.sl),
+                        R.id.widget_square_target,
+                        trade.targetText(),
                     )
-                    views.setViewVisibility(R.id.widget_square_line, View.VISIBLE)
+                    views.setTextColor(
+                        R.id.widget_square_target,
+                        if (trade.phase == "cruise") palette.secondary else palette.accent,
+                    )
+                    views.setTextViewText(
+                        R.id.widget_square_market,
+                        trade.marketText(),
+                    )
                     views.setImageViewBitmap(
                         R.id.widget_square_line,
                         TradeLineRenderer.render(context, trade, backgroundColor),
+                    )
+                    views.setContentDescription(
+                        R.id.widget_square_line,
+                        "${trade.stopText()} a la izquierda y ${trade.targetText()} a la derecha",
+                    )
+                    setOperationDetailsVisible(views, true)
+                    views.setViewVisibility(
+                        R.id.widget_square_entry,
+                        if (trade.showEntry) View.VISIBLE else View.GONE,
+                    )
+                    views.setViewVisibility(
+                        R.id.widget_square_target,
+                        if (trade.phase == "cruise") View.GONE else View.VISIBLE,
                     )
                 }
 
@@ -166,6 +201,15 @@ class SquareTradeWidgetProvider : AppWidgetProvider() {
                 views.setOnClickPendingIntent(R.id.widget_square_root, open)
                 manager.updateAppWidget(id, views)
             }
+        }
+
+        private fun setOperationDetailsVisible(views: RemoteViews, visible: Boolean) {
+            val visibility = if (visible) View.VISIBLE else View.GONE
+            views.setViewVisibility(R.id.widget_square_profit_row, visibility)
+            views.setViewVisibility(R.id.widget_square_entry, visibility)
+            views.setViewVisibility(R.id.widget_square_line, visibility)
+            views.setViewVisibility(R.id.widget_square_levels, visibility)
+            views.setViewVisibility(R.id.widget_square_market, visibility)
         }
     }
 }

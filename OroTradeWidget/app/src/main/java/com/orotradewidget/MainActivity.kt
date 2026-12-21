@@ -313,7 +313,8 @@ class MainActivity : Activity() {
 
     private fun showWidgetAppearance() {
         val prefs = getSharedPreferences(MonitorService.PREFS, MODE_PRIVATE)
-        val selected = WidgetAppearance.backgroundColor(this)
+        val selected = WidgetAppearance.baseBackgroundColor(this)
+        var transparency = WidgetAppearance.backgroundTransparency(this)
         val hsv = FloatArray(3)
         Color.colorToHSV(selected, hsv)
         val density = resources.displayMetrics.density
@@ -334,20 +335,34 @@ class MainActivity : Activity() {
             setTypeface(null, android.graphics.Typeface.BOLD)
         }
         val previewProfit = TextView(this).apply {
-            text = "+$24.80 ↑"
+            text = "+$24.80"
             textSize = 25f
             setTypeface(null, android.graphics.Typeface.BOLD)
         }
+        val previewPips = TextView(this).apply {
+            text = "+18.4 pips"
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+        }
+        val previewProfitRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(previewProfit)
+            addView(previewPips, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(8) })
+        }
         val previewDetails = TextView(this).apply {
-            text = "Precio 2,354.42  ·  Piso SL +90 pips"
+            text = "Entrada 2,354.42  ·  SL / BE +45"
             textSize = 12f
         }
         preview.addView(previewTitle)
-        preview.addView(previewProfit)
+        preview.addView(previewProfitRow)
         preview.addView(previewDetails)
         content.addView(
             preview,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(112)),
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(120)),
         )
         val hexText = TextView(this).apply {
             gravity = Gravity.CENTER
@@ -355,23 +370,42 @@ class MainActivity : Activity() {
             setPadding(0, dp(6), 0, dp(4))
         }
         content.addView(hexText)
+        val transparencyLabel = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, dp(5), 0, 0)
+        }
 
         fun refreshPreview() {
             val color = Color.HSVToColor(hsv)
             val palette = WidgetAppearance.palette(color)
+            val alpha = (255 * (100 - transparency) / 100f).toInt()
+            val previewColor = Color.argb(
+                alpha,
+                Color.red(color),
+                Color.green(color),
+                Color.blue(color),
+            )
             preview.background = GradientDrawable().apply {
-                setColor(color)
+                setColor(previewColor)
                 cornerRadius = dp(18).toFloat()
-                setStroke(dp(1), palette.track)
+                setStroke(dp(1), Color.argb(
+                    alpha,
+                    Color.red(palette.track),
+                    Color.green(palette.track),
+                    Color.blue(palette.track),
+                ))
             }
             previewTitle.setTextColor(palette.primary)
             previewProfit.setTextColor(palette.positive)
+            previewPips.setTextColor(palette.positive)
             previewDetails.setTextColor(palette.secondary)
             hexText.text = String.format(
                 java.util.Locale.US,
-                "Fondo #%06X · aplicado a ambos widgets",
+                "Fondo #%06X · transparencia %d%% · widgets y notificación",
                 0xFFFFFF and color,
+                transparency,
             )
+            transparencyLabel.text = "Transparencia: $transparency%"
         }
 
         fun addColorSlider(
@@ -411,6 +445,25 @@ class MainActivity : Activity() {
         val valueSlider = addColorSlider("Brillo", 100, (hsv[2] * 100).toInt()) {
             hsv[2] = it / 100f
         }
+        content.addView(transparencyLabel)
+        val transparencySlider = SeekBar(this).apply {
+            max = 100
+            progress = transparency
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?,
+                    progress: Int,
+                    fromUser: Boolean,
+                ) {
+                    transparency = progress.coerceIn(0, 100)
+                    refreshPreview()
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        content.addView(transparencySlider)
 
         content.addView(TextView(this).apply {
             text = "Preajustes"
@@ -465,7 +518,10 @@ class MainActivity : Activity() {
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val color = Color.HSVToColor(hsv)
-                prefs.edit().putInt(WidgetAppearance.BACKGROUND_KEY, color).apply()
+                prefs.edit()
+                    .putInt(WidgetAppearance.BACKGROUND_KEY, color)
+                    .putInt(WidgetAppearance.BACKGROUND_TRANSPARENCY_KEY, transparency)
+                    .apply()
                 TradeWidgetProvider.refreshAll(this)
                 SquareTradeWidgetProvider.refreshAll(this)
                 dialog.dismiss()

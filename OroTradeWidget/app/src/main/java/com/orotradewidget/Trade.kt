@@ -13,6 +13,7 @@ data class Trade(
     val tp: Double,
     val market: Double,
     val profit: Double,
+    val pips: Double,
     val progress: Int,
     val entryProgress: Float,
     val digits: Int,
@@ -56,7 +57,8 @@ data class Trade(
             return Trade(
                 j.optString("ticket"), j.optString("symbol"), side, j.optString("status"),
                 j.optDouble("volume"), entry, sl, tp, market,
-                j.optDouble("profit"), calculatedProgress, e.toFloat(), j.optInt("digits", 2).coerceIn(0, 8),
+                j.optDouble("profit"), j.optDouble("pips"), calculatedProgress, e.toFloat(),
+                j.optInt("digits", 2).coerceIn(0, 8),
                 phase, j.optBoolean("show_entry", phase == "active"),
                 j.optString("sl_label", "SL"), j.optString("tp_label", "TP de señal"), gap, stopPips,
                 beTrigger, cruiseFloor, j.optString("profit_trend", "steady"),
@@ -85,6 +87,14 @@ data class Trade(
     fun marketText(): String = if (phase == "cruise") {
         "Precio ${formatPrice(market)} · ${"%.1f".format(java.util.Locale.US, gapPips)} pips del piso"
     } else "Precio ${formatPrice(market)} · ${progress}% del recorrido"
+
+    fun pipsText(): String = if (status.equals("PENDING", ignoreCase = true)) {
+        "— pips"
+    } else {
+        String.format(java.util.Locale.US, "%+.1f pips", pips)
+    }
+
+    fun entryText(): String = "Entrada ${formatPrice(entry)}"
 
     fun profitTrendArrow(): String = when (profitTrend) {
         "up" -> "↑"

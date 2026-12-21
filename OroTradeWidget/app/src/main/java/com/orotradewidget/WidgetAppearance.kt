@@ -6,7 +6,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.Build
+import android.util.TypedValue
 import android.util.LruCache
+import android.widget.RemoteViews
 import org.json.JSONObject
 
 data class WidgetTextPalette(
@@ -20,12 +23,34 @@ data class WidgetTextPalette(
 
 object WidgetAppearance {
     const val BACKGROUND_KEY = "widget_background_color"
+    const val BACKGROUND_TRANSPARENCY_KEY = "widget_background_transparency"
     private const val DEFAULT_BACKGROUND = 0xFF111719.toInt()
     private val backgroundCache = LruCache<String, Bitmap>(4)
 
-    fun backgroundColor(context: Context): Int =
+    fun baseBackgroundColor(context: Context): Int =
         context.getSharedPreferences(MonitorService.PREFS, Context.MODE_PRIVATE)
             .getInt(BACKGROUND_KEY, DEFAULT_BACKGROUND)
+
+    fun backgroundTransparency(context: Context): Int =
+        context.getSharedPreferences(MonitorService.PREFS, Context.MODE_PRIVATE)
+            .getInt(BACKGROUND_TRANSPARENCY_KEY, 0)
+            .coerceIn(0, 100)
+
+    fun backgroundColor(context: Context): Int {
+        val base = baseBackgroundColor(context)
+        val alpha = (255 * (100 - backgroundTransparency(context)) / 100f).toInt()
+        return Color.argb(alpha, Color.red(base), Color.green(base), Color.blue(base))
+    }
+
+    fun setBackgroundHeight(views: RemoteViews, viewId: Int, heightDp: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            views.setViewLayoutHeight(
+                viewId,
+                heightDp.toFloat(),
+                TypedValue.COMPLEX_UNIT_DIP,
+            )
+        }
+    }
 
     fun isSnapshotFresh(snapshot: JSONObject, now: Long = System.currentTimeMillis()): Boolean {
         val receivedAt = snapshot.optLong("received_at_ms", 0L)
@@ -62,6 +87,7 @@ object WidgetAppearance {
         val width = (widthDp * density).toInt().coerceAtLeast(1)
         val height = (heightDp * density).toInt().coerceAtLeast(1)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        bitmap.density = context.resources.displayMetrics.densityDpi
         val canvas = Canvas(bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         val bounds = RectF(
@@ -75,7 +101,13 @@ object WidgetAppearance {
         canvas.drawRoundRect(bounds, radius, radius, paint)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = density
-        paint.color = palette(color).track
+        val track = palette(color).track
+        paint.color = Color.argb(
+            Color.alpha(color),
+            Color.red(track),
+            Color.green(track),
+            Color.blue(track),
+        )
         canvas.drawRoundRect(bounds, radius, radius, paint)
         backgroundCache.put(cacheKey, bitmap)
         return bitmap

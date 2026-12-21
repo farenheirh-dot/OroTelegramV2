@@ -5,14 +5,16 @@
     <ImageView
         android:id="@+id/widget_square_background"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:scaleType="fitXY"
-        android:contentDescription="@null" />
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:contentDescription="@null"
+        android:scaleType="fitXY" />
     <LinearLayout
+        android:id="@+id/widget_square_content"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical"
-        android:padding="14dp">
+        android:padding="11dp">
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -32,15 +34,22 @@
                 android:layout_weight="1"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="XAUUSD"
+                android:text="OroTelegram"
                 android:textSize="15sp"
                 android:textStyle="bold" />
             <TextView
                 android:id="@+id/widget_square_more"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textColor="#9BAAA4"
-                android:textSize="10sp" />
+                android:layout_marginEnd="5dp"
+                android:textSize="9sp" />
+            <TextView
+                android:id="@+id/widget_square_live"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="EN VIVO"
+                android:textSize="9sp"
+                android:textStyle="bold" />
         </LinearLayout>
         <TextView
             android:id="@+id/widget_square_phase"
@@ -48,85 +57,82 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:ellipsize="end"
-            android:maxLines="1"
-            android:text="BUY · CRUCERO"
-            android:textSize="11sp"
+            android:maxLines="2"
+            android:text="Sin operaciones"
+            android:textSize="10sp"
             android:textStyle="bold" />
-        <TextView
-            android:id="@+id/widget_square_profit"
+        <LinearLayout
+            android:id="@+id/widget_square_profit_row"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="5dp"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="+$24.80 ↑"
-            android:textSize="28sp"
-            android:textStyle="bold" />
+            android:layout_marginTop="3dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <TextView
+                android:id="@+id/widget_square_profit"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="+$0.00"
+                android:textSize="27sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/widget_square_pips"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="7dp"
+                android:text="+0.0 pips"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
         <TextView
-            android:id="@+id/widget_square_gap"
+            android:id="@+id/widget_square_entry"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="25.0 pips sobre piso"
-            android:textSize="10sp" />
+            android:layout_marginTop="2dp"
+            android:gravity="center"
+            android:text="Entrada 0.00"
+            android:textSize="9sp" />
         <ImageView
             android:id="@+id/widget_square_line"
             android:layout_width="match_parent"
             android:layout_height="14dp"
-            android:layout_marginTop="2dp"
-            android:scaleType="fitXY"
-            android:contentDescription="Precio actual en relación con el piso de protección" />
+            android:layout_marginTop="1dp"
+            android:contentDescription="Precio entre stop loss y nivel favorable"
+            android:scaleType="fitXY" />
         <LinearLayout
+            android:id="@+id/widget_square_levels"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="1dp"
             android:orientation="horizontal">
-            <LinearLayout
+            <TextView
+                android:id="@+id/widget_square_stop"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:orientation="vertical">
-                <TextView
-                    android:id="@+id/widget_square_market_label"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="PRECIO"
-                    android:textSize="9sp" />
-                <TextView
-                    android:id="@+id/widget_square_market"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:ellipsize="end"
-                    android:maxLines="1"
-                    android:text="2,354.42"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
-            <LinearLayout
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="SL 0.00"
+                android:textSize="9sp" />
+            <TextView
+                android:id="@+id/widget_square_target"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
+                android:ellipsize="end"
                 android:gravity="end"
-                android:orientation="vertical">
-                <TextView
-                    android:id="@+id/widget_square_floor_label"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:gravity="end"
-                    android:text="PISO SL"
-                    android:textSize="9sp" />
-                <TextView
-                    android:id="@+id/widget_square_floor"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:ellipsize="end"
-                    android:gravity="end"
-                    android:maxLines="1"
-                    android:text="2,351.92"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
-            </LinearLayout>
+                android:maxLines="1"
+                android:text="BE +45 0.00"
+                android:textSize="9sp" />
         </LinearLayout>
+        <TextView
+            android:id="@+id/widget_square_market"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="3dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="Precio 0.00"
+            android:textSize="10sp" />
     </LinearLayout>
 </FrameLayout>

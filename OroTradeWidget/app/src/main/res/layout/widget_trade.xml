@@ -1,19 +1,132 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:id="@+id/widget_root" android:layout_width="match_parent" android:layout_height="match_parent">
-    <ImageView android:id="@+id/widget_background" android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="fitXY" android:contentDescription="@null" />
-    <LinearLayout android:id="@+id/widget_content" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:padding="10dp">
-        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
-            <TextView android:id="@+id/widget_connection_dot" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="●" android:textSize="12sp" android:layout_marginEnd="5dp" />
-            <TextView android:id="@+id/widget_side" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="MT5 · SIN POSICIONES" android:textStyle="bold" android:textSize="14sp" />
-            <TextView android:id="@+id/widget_profit" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="—" android:textStyle="bold" android:textSize="17sp" />
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+    <ImageView
+        android:id="@+id/widget_background"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:contentDescription="@null"
+        android:scaleType="fitXY" />
+    <LinearLayout
+        android:id="@+id/widget_content"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:padding="10dp">
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <TextView
+                android:id="@+id/widget_connection_dot"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="5dp"
+                android:text="●"
+                android:textSize="12sp" />
+            <TextView
+                android:id="@+id/widget_side"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="OroTelegram"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/widget_live"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text="EN VIVO"
+                android:textSize="9sp"
+                android:textStyle="bold" />
         </LinearLayout>
-        <TextView android:id="@+id/widget_subtitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="1dp" android:text="Conecta el puente MT5" android:textSize="11sp" />
-        <ImageView android:id="@+id/widget_line" android:layout_width="match_parent" android:layout_height="18dp" android:layout_marginTop="5dp" android:scaleType="fitXY" android:contentDescription="Precio entre stop loss y take profit" />
-        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
-            <TextView android:id="@+id/widget_sl" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:text="SL —" android:textSize="10sp" />
-            <TextView android:id="@+id/widget_entry" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:gravity="center" android:text="Entrada —" android:textSize="10sp" />
-            <TextView android:id="@+id/widget_tp" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content" android:gravity="right" android:text="TP —" android:textSize="10sp" />
+        <TextView
+            android:id="@+id/widget_subtitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="1dp"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:text="Sin operaciones"
+            android:textSize="10sp" />
+        <LinearLayout
+            android:id="@+id/widget_profit_row"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <TextView
+                android:id="@+id/widget_profit"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="+$0.00"
+                android:textSize="17sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/widget_pips"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="7dp"
+                android:text="+0.0 pips"
+                android:textSize="10sp"
+                android:textStyle="bold" />
         </LinearLayout>
-        <TextView android:id="@+id/widget_market" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="4dp" android:text="Precio — · Actualizando al conectar" android:textSize="11sp" />
+        <TextView
+            android:id="@+id/widget_entry"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="1dp"
+            android:gravity="center"
+            android:text="Entrada 0.00"
+            android:textSize="9sp" />
+        <ImageView
+            android:id="@+id/widget_line"
+            android:layout_width="match_parent"
+            android:layout_height="16dp"
+            android:layout_marginTop="1dp"
+            android:contentDescription="Precio entre stop loss y nivel favorable"
+            android:scaleType="fitXY" />
+        <LinearLayout
+            android:id="@+id/widget_levels"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+            <TextView
+                android:id="@+id/widget_sl"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="SL 0.00"
+                android:textSize="9sp" />
+            <TextView
+                android:id="@+id/widget_tp"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:gravity="end"
+                android:maxLines="1"
+                android:text="BE +45 0.00"
+                android:textSize="9sp" />
+        </LinearLayout>
+        <TextView
+            android:id="@+id/widget_market"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="Precio 0.00"
+            android:textSize="10sp" />
     </LinearLayout>
 </FrameLayout>
