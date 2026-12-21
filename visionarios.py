@@ -28,6 +28,7 @@ except ImportError:
 
 VISIONARIOS_GROUP_NAMES = ("VISIONARIOS VIP", "PRUEBA ALERTAS")
 PIPS_PER_PRICE_UNIT = 10.0
+CRUISE_SETTINGS_FILE = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2" / "visionarios_settings.json"
 
 
 def normalize_group_name(name: str | None) -> str:
@@ -169,6 +170,14 @@ def pending_expired(direction: str, reference_price: float, quote: float) -> boo
     return favorable >= price_delta_for_pips(40)
 
 
+def cruise_action_at_100(cruise_enabled: bool, signal_tp_pips: float | None) -> str:
+    if cruise_enabled:
+        return "cruise"
+    if signal_tp_pips is not None and signal_tp_pips >= 100:
+        return "signal_tp"
+    return "close_at_100"
+
+
 def validate_signal_levels(signal: dict) -> None:
     """Reject internally contradictory levels before sending any order to MT5."""
     side = str(signal.get("direction") or "").upper()
@@ -198,6 +207,34 @@ class VisionariosTradeManager:
         self.lock = threading.RLock()
         self.path = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2" / "visionarios_state.json"
         self.sessions = self._load()
+        self.cruise_enabled = self._load_cruise_enabled()
+
+    @staticmethod
+    def _load_cruise_enabled() -> bool:
+        try:
+            settings = json.loads(CRUISE_SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(settings, dict):
+                return bool(settings.get("cruise_enabled", True))
+        except (OSError, ValueError, TypeError):
+            pass
+        return True
+
+    def set_cruise_enabled(self, enabled: bool) -> bool:
+        enabled = bool(enabled)
+        with self.lock:
+            previous = self.cruise_enabled
+            self.cruise_enabled = enabled
+            try:
+                CRUISE_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                temporary = CRUISE_SETTINGS_FILE.with_suffix(".tmp")
+                temporary.write_text(
+                    json.dumps({"cruise_enabled": enabled}), encoding="utf-8",
+                )
+                temporary.replace(CRUISE_SETTINGS_FILE)
+            except OSError:
+                self.cruise_enabled = previous
+                raise
+        return self.cruise_enabled
 
     def _load(self):
         try:
@@ -232,6 +269,31 @@ class VisionariosTradeManager:
                        key=lambda target: abs(target - reference))
         index = int(leg.get("tp_index", 1)) - 1
         return float(targets[index]) if 0 <= index < len(targets) else None
+
+    def _signal_target(self, session, leg):
+        target = leg.get("signal_tp")
+        if target is None:
+            target = leg.get("tp")
+        if target is None:
+            target = self._target_for_leg(
+                session, leg, session.get("targets") or [],
+            )
+        return float(target) if target is not None else None
+
+    def _signal_target_pips(self, session, leg):
+        target = self._signal_target(session, leg)
+        if target is None:
+            return None
+        stage = str(leg.get("stage", "initial"))
+        signal_entry = (
+            session.get("reentry") if stage == "reentry"
+            else session.get("entry")
+        )
+        if signal_entry is None:
+            return None
+        delta = (target - float(signal_entry) if session["side"] == "BUY"
+                 else float(signal_entry) - target)
+        return delta * PIPS_PER_PRICE_UNIT
 
     def _demo(self, symbol, expected_login=None, expected_server=None):
         if mt5 is None:
@@ -345,6 +407,11 @@ class VisionariosTradeManager:
                 "price": round(float(pending_price), int(info.digits)),
                 "type_filling": mt5.ORDER_FILLING_RETURN,
             })
+        if not self.cruise_enabled:
+            target_pips = self._signal_target_pips(session, leg)
+            if target_pips is None or target_pips < 100:
+                leg["signal_tp"] = self._signal_target(session, leg)
+                leg["tp"] = None
         if leg.get("sl") is not None:
             request["sl"] = round(float(leg["sl"]), int(info.digits))
         if leg.get("tp") is not None:
@@ -391,9 +458,11 @@ class VisionariosTradeManager:
     @staticmethod
     def _make_legs(stage, stop, targets):
         if not targets:
-            return [{"stage": stage, "tp_index": 1, "tp": None, "sl": float(stop)}]
+            return [{"stage": stage, "tp_index": 1, "tp": None,
+                     "signal_tp": None, "sl": float(stop)}]
         return [{"stage": stage, "tp_index": index + 1,
-                 "tp": float(target), "sl": float(stop)}
+                 "tp": float(target), "signal_tp": float(target),
+                 "sl": float(stop)}
                 for index, target in enumerate(targets)]
 
     def _activation_time(self, leg):
@@ -738,13 +807,24 @@ class VisionariosTradeManager:
             return True
         success = True
         for leg in session["initial"] + session["reentry_orders"]:
-            if leg.get("pending"):
-                continue
             target = self._target_for_leg(session, leg, targets)
-            if target is None:
+            leg["signal_tp"] = target
+            target_pips = self._signal_target_pips(session, leg)
+            active_target = (
+                target if self.cruise_enabled
+                or (target_pips is not None and target_pips >= 100)
+                else None
+            )
+            leg["tp"] = active_target
+            if leg.get("pending"):
                 continue
             positions = mt5.positions_get(ticket=int(leg.get("ticket", 0) or 0)) or ()
             if not positions:
+                continue
+            position_tp = float(getattr(positions[0], "tp", 0) or 0)
+            if active_target is None:
+                if position_tp > 0:
+                    success = self._modify_leg(leg, session, tp=0) and success
                 continue
             tick = mt5.symbol_info_tick(session["symbol"])
             if tick is None:
@@ -1376,7 +1456,27 @@ class VisionariosTradeManager:
     def _manage_leg(self, session, leg, nowquote, atr):
         pending_ref = float(leg.get("pending_price", session.get("pending_ref", session["entry"])) or 0)
         self._promote_filled(leg, session)
+        signal_target = self._signal_target(session, leg)
+        signal_target_pips = self._signal_target_pips(session, leg)
         if leg.get("pending"):
+            active_target = (
+                signal_target if self.cruise_enabled
+                or (signal_target_pips is not None and signal_target_pips >= 100)
+                else None
+            )
+            current_target = leg.get("tp")
+            targets_match = (
+                active_target is None and current_target is None
+                or active_target is not None and current_target is not None
+                and abs(float(active_target) - float(current_target)) < 1e-8
+            )
+            if not targets_match:
+                previous_target = current_target
+                leg["signal_tp"] = signal_target
+                leg["tp"] = active_target
+                if not self._modify_pending_prices(leg, session, pending_ref):
+                    leg["tp"] = previous_target
+                    return
             if leg.get("stage") == "reentry":
                 if self._initial_is_pending_or_open(session):
                     # Keep the safety reentry waiting while the initial entry is
@@ -1448,6 +1548,10 @@ class VisionariosTradeManager:
         pips = favorable * PIPS_PER_PRICE_UNIT
         info = mt5.symbol_info(session["symbol"])
         point = float(info.point or .001)
+        if (leg.get("target_close_pending") is not None
+                and not self.cruise_enabled
+                and (signal_target_pips is None or signal_target_pips < 100)):
+            leg.pop("target_close_pending", None)
         if leg.get("target_close_pending") is not None:
             target = float(leg["target_close_pending"])
             target_quote = nowquote[0] if is_buy else nowquote[1]
@@ -1457,6 +1561,35 @@ class VisionariosTradeManager:
                 return
             if self._modify_leg(leg, session, tp=target):
                 leg.pop("target_close_pending", None)
+        if (pips < 100 and cruise_action_at_100(
+                self.cruise_enabled, signal_target_pips,
+        ) == "signal_tp"):
+            target_quote = nowquote[0] if is_buy else nowquote[1]
+            target_reached = (
+                target_quote >= signal_target if is_buy
+                else target_quote <= signal_target
+            )
+            if target_reached:
+                self._close_position_leg(session, leg, "tp")
+                return
+        if self.cruise_enabled:
+            desired_tp = signal_target if pips < 45 and not leg.get("be_done") else None
+        else:
+            desired_tp = (
+                signal_target if signal_target_pips is not None
+                and signal_target_pips >= 100 else None
+            )
+        current_tp = float(getattr(pos, "tp", 0) or 0)
+        if desired_tp is None:
+            tp_changed = current_tp > 0
+        else:
+            tp_changed = abs(current_tp - float(desired_tp)) > point * 0.5
+        if tp_changed and pips < 100:
+            if not self._modify_leg(
+                leg, session,
+                tp=float(desired_tp) if desired_tp is not None else 0,
+            ):
+                return
         if pips >= 45 and not leg.get("be_done"):
             if leg in session["initial"]:
                 session["initial_be_triggered"] = True
@@ -1467,13 +1600,38 @@ class VisionariosTradeManager:
                     if pending.get("pending"):
                         self._cancel_order(pending)
             stop = entry + price_delta_for_pips(3) if is_buy else entry - price_delta_for_pips(3)
-            # Remove any fixed TP at +45 so the position remains open for the
-            # +100 cruise trigger and can then be managed by the trailing SL.
-            tp_update = 0 if float(getattr(pos, "tp", 0) or 0) > 0 else None
+            keep_signal_tp = (
+                not self.cruise_enabled and signal_target_pips is not None
+                and signal_target_pips >= 100
+            )
+            tp_update = (
+                None if keep_signal_tp
+                else 0 if float(getattr(pos, "tp", 0) or 0) > 0 else None
+            )
             if self._modify_leg(leg, session, sl=stop, tp=tp_update):
                 leg["be_done"] = True
                 self._emit("visionarios_be", session, leg)
         if pips >= 100 and not leg.get("cruise"):
+            action_at_100 = cruise_action_at_100(
+                self.cruise_enabled, signal_target_pips,
+            )
+            if action_at_100 != "cruise":
+                if action_at_100 == "signal_tp":
+                    target_quote = nowquote[0] if is_buy else nowquote[1]
+                    target_reached = (
+                        target_quote >= signal_target if is_buy
+                        else target_quote <= signal_target
+                    )
+                    if target_reached:
+                        self._close_position_leg(session, leg, "tp")
+                        return
+                    current_tp = float(getattr(pos, "tp", 0) or 0)
+                    if abs(current_tp - signal_target) > point * 0.5:
+                        if not self._modify_leg(leg, session, tp=signal_target):
+                            return
+                    return
+                self._close_position_leg(session, leg, "tp_100")
+                return
             # At +100 pips, remove the fixed TP and install the +90-pip floor
             # in the same MT5 request before enabling the dynamic cruise.
             floor = entry + price_delta_for_pips(90) if is_buy else entry - price_delta_for_pips(90)
@@ -1923,6 +2081,8 @@ class VisionariosTradeManager:
                                            for leg in filled_legs}
                                 if session.get("final_cause"):
                                     outcome = str(session["final_cause"])
+                                elif reasons == {"tp_100"}:
+                                    outcome = "TP por +100 pips"
                                 elif reasons == {"tp"}:
                                     outcome = "TP alcanzado"
                                 elif "cruise" in reasons or "cruise_floor" in reasons:

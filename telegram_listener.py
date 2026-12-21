@@ -667,6 +667,10 @@ class TelegramMonitor:
             self.trade_executor,
             notify=lambda event: self.events.put(("trade_notification", event)),
         ) if self.trade_executor else None
+        self.visionarios_cruise_var = tk.BooleanVar(
+            value=(self.visionarios_manager.cruise_enabled
+                   if self.visionarios_manager else True),
+        )
         self.trade_history = TradeHistory()
         self.mobile_httpd = None
         self.mobile_tunnel = None
@@ -1111,6 +1115,20 @@ class TelegramMonitor:
             font=("Segoe UI", 8), wraplength=430, justify="left",
         )
         self.trade_status.pack(fill="x", pady=(4, 5))
+        cruise_controls = tk.Frame(controls_card, bg="#18212a")
+        cruise_controls.pack(fill="x", pady=(0, 4))
+        self.visionarios_cruise_toggle = tk.Checkbutton(
+            cruise_controls, text=self._visionarios_cruise_label(
+                bool(self.visionarios_cruise_var.get()),
+            ),
+            variable=self.visionarios_cruise_var,
+            command=self._toggle_visionarios_cruise,
+            bg="#18212a", fg="#d1dbe5", activebackground="#18212a",
+            activeforeground="white", selectcolor="#111820",
+            font=("Segoe UI", 7, "bold"), cursor="hand2", relief="flat",
+            state="normal" if self.visionarios_manager else "disabled",
+        )
+        self.visionarios_cruise_toggle.pack(side="left", anchor="w")
         mode_controls = tk.Frame(controls_card, bg="#18212a")
         mode_controls.pack(fill="x", pady=(0, 5))
         self.scheduled_signals_button = tk.Button(
@@ -1444,6 +1462,35 @@ class TelegramMonitor:
             self._save_ui_preferences()
         except OSError as exc:
             self.events.put(("trade_status", f"No pude guardar la preferencia de capturas: {exc}"))
+
+    @staticmethod
+    def _visionarios_cruise_label(enabled: bool) -> str:
+        return f"MODO CRUCERO (+100 PIPS): {'ACTIVADO' if enabled else 'DESACTIVADO'}"
+
+    def _set_visionarios_cruise_control(self, enabled: bool) -> None:
+        self.visionarios_cruise_var.set(bool(enabled))
+        self.visionarios_cruise_toggle.configure(
+            text=self._visionarios_cruise_label(bool(enabled)),
+        )
+
+    def _toggle_visionarios_cruise(self) -> None:
+        if not self.visionarios_manager:
+            return
+        enabled = bool(self.visionarios_cruise_var.get())
+        try:
+            self.visionarios_manager.set_cruise_enabled(enabled)
+        except OSError as exc:
+            self._set_visionarios_cruise_control(
+                self.visionarios_manager.cruise_enabled,
+            )
+            self.events.put(("trade_status", f"No pude guardar el modo crucero: {exc}"))
+            return
+        self._set_visionarios_cruise_control(enabled)
+        self.events.put((
+            "trade_status",
+            f"MODO CRUCERO {'ACTIVADO' if enabled else 'DESACTIVADO'} · "
+            "la opción se aplicará cuando cada operación alcance +100 pips.",
+        ))
 
     @staticmethod
     def _capture_desktop(chat_id: int, message_id: int, is_edit: bool = False) -> str:
@@ -1870,9 +1917,33 @@ class TelegramMonitor:
                 f"Lectura: {'activa' if self.listener_active else 'detenida'}\n"
                 f"Grupos seleccionados: {groups}\n"
                 f"Copia DEMO: {'armada' if self.copy_armed else 'pausada'}\n"
+                f"Modo Crucero: {'activado' if self.visionarios_manager and self.visionarios_manager.cruise_enabled else 'desactivado'}\n"
                 f"Símbolo/lote: {self.trade_symbol_var.get()} / {self.trade_volume_var.get()}\n"
                 f"Operación: {operation}"
             )}
+        if action == "cruise_mode_state":
+            if not self.visionarios_manager:
+                return {"ok": False, "text": "Gestor de señales no disponible."}
+            enabled = self.visionarios_manager.cruise_enabled
+            return {
+                "ok": True, "cruise_enabled": enabled,
+                "text": f"Modo Crucero {'activado' if enabled else 'desactivado'}.",
+            }
+        if action == "set_cruise_mode":
+            if not self.visionarios_manager:
+                return {"ok": False, "text": "Gestor de señales no disponible."}
+            enabled = data.get("enabled")
+            if not isinstance(enabled, bool):
+                return {"ok": False, "text": "El estado del modo Crucero no es válido."}
+            self.visionarios_manager.set_cruise_enabled(enabled)
+            self._set_visionarios_cruise_control(enabled)
+            return {
+                "ok": True, "cruise_enabled": enabled,
+                "text": (
+                    f"Modo Crucero {'activado' if enabled else 'desactivado'}. "
+                    "La opción se aplicará cuando cada operación alcance +100 pips."
+                ),
+            }
         if action == "trade_details":
             return {"text": self.visionarios_manager.active_summary()
                     if self.visionarios_manager else "Gestor Visionarios no disponible."}

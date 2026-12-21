@@ -348,6 +348,17 @@ class TelegramControlBot:
             await self._send_menu(chat_id)
         elif data == "status":
             await self._show_status(chat_id)
+        elif data == "cruise_mode":
+            await self._show_cruise_mode(chat_id)
+        elif data.startswith("cruise_mode:set:"):
+            value = data.rsplit(":", 1)[-1]
+            if value not in {"0", "1"}:
+                await self._show_cruise_mode(chat_id, "No reconocí esa opción.")
+                return
+            result = await self._dispatch(
+                "set_cruise_mode", {"enabled": value == "1"},
+            )
+            await self._show_cruise_mode(chat_id, self._result_text(result))
         elif data == "trade":
             result = await self._dispatch("trade_details")
             await self._send_message(chat_id, self._result_text(result), self._keyboard([[("Menú", "home")]]))
@@ -739,10 +750,36 @@ class TelegramControlBot:
             [("Estado", "status"), ("Lectura", "reading")],
             [("Grupos", "groups"), ("Señales programadas", "scheduled")],
             [("Copia DEMO", "copy"), ("Operación", "trade")],
+            [("Modo Crucero", "cruise_mode")],
             [("Resultados", "results"), ("Historial", "history")],
             [("Saldo", "balance"), ("Historial saldo", "balance_history")],
             [("Mensajes recientes", "recent")],
             [("Ayuda", "help")],
+        ])
+        await self._send_message(chat_id, text, keyboard)
+
+    async def _show_cruise_mode(self, chat_id: int, notice: str = "") -> None:
+        result = await self._dispatch("cruise_mode_state")
+        if not result.get("ok", True) or "cruise_enabled" not in result:
+            await self._send_message(
+                chat_id, self._result_text(result),
+                self._keyboard([[("Menú", "home")]]),
+            )
+            return
+        enabled = bool(result["cruise_enabled"])
+        state = "ACTIVADO" if enabled else "DESACTIVADO"
+        detail = (
+            "Al llegar a +100 pips, continuará el trailing de Crucero."
+            if enabled else
+            "Al llegar a +100 pips, cerrará en el TP de la señal si es de +100 pips o más; "
+            "si es menor, cerrará al llegar a +100."
+        )
+        prefix = f"{notice}\n\n" if notice else ""
+        text = f"{prefix}Modo Crucero: <b>{state}</b>.\n{detail}"
+        keyboard = self._keyboard([
+            [("Desactivar" if enabled else "Activar",
+              f"cruise_mode:set:{0 if enabled else 1}")],
+            [("Menú", "home")],
         ])
         await self._send_message(chat_id, text, keyboard)
 
@@ -1398,6 +1435,8 @@ class TelegramControlBot:
                 level_suffix = "" if single_target else f" · TP{level}"
                 if reason == "tp":
                     close_title = "TP alcanzado" if single_target else f"TP{level} alcanzado"
+                elif reason == "tp_100":
+                    close_title = "Cierre en +100 pips" if single_target else f"TP{level} · +100 pips"
                 elif reason in {"cruise", "cruise_floor"}:
                     close_title = "TP por Crucero" if single_target else f"TP por Crucero · TP{level}"
                 elif reason == "sl" and pips >= 0:

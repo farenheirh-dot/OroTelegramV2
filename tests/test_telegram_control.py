@@ -85,6 +85,58 @@ class TelegramControlBotTests(unittest.TestCase):
 
 
 class TelegramControlFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cruise_mode_panel_shows_persistent_setting_and_toggle_action(self):
+        bot = TelegramControlBot(
+            token="12345:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO",
+            dispatch=lambda _action, _data: None,
+            on_status=lambda _status: None,
+            on_paired=lambda _token, _user_id: None,
+            authorized_user_id=123,
+        )
+        bot._dispatch = AsyncMock(return_value={
+            "ok": True, "cruise_enabled": True,
+        })
+        bot._send_message = AsyncMock()
+
+        await bot._show_cruise_mode(123)
+
+        text, keyboard = bot._send_message.call_args.args[1:]
+        self.assertIn("ACTIVADO", text)
+        button = keyboard["inline_keyboard"][0][0]
+        self.assertEqual(button["text"], "Desactivar")
+        self.assertEqual(button["callback_data"], "cruise_mode:set:0")
+
+    async def test_cruise_mode_callback_updates_shared_preference(self):
+        bot = TelegramControlBot(
+            token="12345:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO",
+            dispatch=lambda _action, _data: None,
+            on_status=lambda _status: None,
+            on_paired=lambda _token, _user_id: None,
+            authorized_user_id=123,
+        )
+        bot._dispatch = AsyncMock(side_effect=[
+            {"ok": True, "text": "Modo Crucero desactivado."},
+            {"ok": True, "cruise_enabled": False},
+        ])
+        bot._send_message = AsyncMock()
+        bot._answer_callback = AsyncMock()
+        callback = {
+            "id": "callback-1",
+            "from": {"id": 123},
+            "message": {"chat": {"id": 123, "type": "private"}},
+            "data": "cruise_mode:set:0",
+        }
+
+        await bot._handle_callback(callback)
+
+        bot._dispatch.assert_any_await(
+            "set_cruise_mode", {"enabled": False},
+        )
+        bot._dispatch.assert_any_await("cruise_mode_state")
+        self.assertTrue(bot._send_message.await_args.args[1].startswith(
+            "Modo Crucero desactivado.",
+        ))
+
     async def test_history_button_displays_trade_outcome_and_pagination(self):
         response = concurrent.futures.Future()
         response.set_result({
