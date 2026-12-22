@@ -562,7 +562,7 @@ class TradeHistory:
             self.record_order_count(trade_id, len(event.get("tickets") or []))
         elif event_type == "visionarios_opened" and trade_id:
             self.record_order_count(trade_id, len(event.get("legs") or []))
-        if event_type == "visionarios_closed" and trade_id:
+        if event_type in {"visionarios_closed", "visionarios_expert_cancelled"} and trade_id:
             self._record_visionarios_stage_results(trade_id, event)
         if trade_id:
             with self._lock, closing(self._connect()) as connection:
@@ -615,6 +615,29 @@ class TradeHistory:
             )
             event["gross_profit"] = float(event.get("profit") or 0)
             close_outcome = outcome
+        elif event_type == "visionarios_expert_cancelled":
+            executed_legs = [
+                leg for leg in event.get("legs") or []
+                if (leg.get("position_id") or leg.get("entry_price")
+                    or leg.get("realized_profit") is not None)
+            ]
+            outcome = "Cancelación del experto"
+            self._update_trade(
+                trade_id,
+                execution_status="executed" if executed_legs else "ignored",
+                execution_reason=(
+                    "Posición cerrada por cancelación del experto."
+                    if executed_legs
+                    else "La entrada pendiente se canceló antes de activarse."
+                ),
+                trade_status="closed" if executed_legs else "not_applicable",
+                progress=None,
+                close_reason=outcome if executed_legs else None,
+            )
+            profits = [leg.get("realized_profit") for leg in executed_legs]
+            if executed_legs and all(value is not None for value in profits):
+                event["gross_profit"] = sum(float(value) for value in profits)
+                close_outcome = outcome
         elif event_type == "visionarios_cancelled":
             self._update_trade(
                 trade_id,

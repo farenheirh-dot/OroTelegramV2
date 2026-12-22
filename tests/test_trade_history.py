@@ -61,6 +61,42 @@ class TradeHistoryTests(unittest.TestCase):
         self.assertEqual(entries[0]["close_reason"], "TP3")
         self.assertIsNone(entries[0]["progress"])
 
+    def test_expert_cancellation_closes_executed_trades_and_ignores_pending_only(self):
+        executed_id = self.record(message_id=108)
+        self.history.apply_trade_event({
+            "type": "visionarios_expert_cancelled",
+            "chat_id": -10055,
+            "message_id": 108,
+            "outcome": "Cancelación del experto",
+            "legs": [{
+                "stage": "initial",
+                "position_id": 901,
+                "exit_reason": "signal_closed",
+                "realized_profit": 4.5,
+                "realized_pips": 12.0,
+            }],
+        })
+        pending_id = self.record(message_id=109)
+        self.history.apply_trade_event({
+            "type": "visionarios_expert_cancelled",
+            "chat_id": -10055,
+            "message_id": 109,
+            "legs": [{
+                "stage": "initial",
+                "exit_reason": "cancelled",
+            }],
+        })
+
+        entries, _ = self.history.list_recent()
+        by_id = {entry["id"]: entry for entry in entries}
+        executed = by_id[executed_id]
+        pending = by_id[pending_id]
+        self.assertEqual(executed["execution_status"], "executed")
+        self.assertEqual(executed["trade_status"], "closed")
+        self.assertEqual(executed["close_reason"], "Cancelación del experto")
+        self.assertEqual(pending["execution_status"], "ignored")
+        self.assertEqual(pending["trade_status"], "not_applicable")
+
     def test_partial_sl_then_external_close_is_recorded_as_closed(self):
         signal_id = self.record(message_id=102, side="SELL")
         event = {"chat_id": -10055, "message_id": 102}

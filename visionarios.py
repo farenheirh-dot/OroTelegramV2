@@ -1076,40 +1076,57 @@ class VisionariosTradeManager:
     def cancel_text(self, chat_id, group_name, text, *, reply_to=None):
         if not uses_visionarios_strategy(group_name) or not re.search(r"\b(?:CANCELADA|CANCELEN)\b", unicodedata.normalize("NFKC", text or "").upper()):
             return None
-        count = 0
         with self.lock:
             candidates = [session for session in self.sessions.values()
-                          if session["chat_id"] == int(chat_id)
-                          and session.get("status") not in {"closed", "cancelled"}
-                          and any(leg.get("pending") for leg in session["initial"] + session["reentry_orders"] + session.get("race_losers", []))]
+                          if int(session.get("chat_id", 0)) == int(chat_id)
+                          and normalize_group_name(session.get("group")) == normalize_group_name(group_name)
+                          and session.get("status") not in {"closed", "cancelled"}]
             if reply_to is not None:
-                exact = [session for session in candidates
-                         if int(session.get("message_id", -1)) == int(reply_to)]
-                if exact:
-                    candidates = exact
+                candidates = [
+                    session for session in candidates
+                    if int(session.get("message_id", -1)) == int(reply_to)
+                ]
+                if not candidates:
+                    return "VISIONARIOS · no encontré la señal referida; no cerré ninguna otra operación."
             elif len(candidates) > 1:
-                return "VISIONARIOS · cancelación ambigua: responde al mensaje de la señal para identificar cuál pendiente cancelar."
-            elif len(candidates) == 1:
-                candidates = candidates[:1]
-            for session in candidates:
-                session_count = 0
-                for leg in session["initial"] + session["reentry_orders"] + session.get("race_losers", []):
-                    if leg.get("pending") and self._cancel_order(leg):
-                        count += 1
-                        session_count += 1
-                if session_count:
-                    has_live = any(
-                        mt5.positions_get(ticket=int(leg.get("ticket", 0) or 0))
-                        for leg in session["initial"] + session["reentry_orders"] + session.get("race_losers", [])
-                        if not leg.get("pending")
-                    )
-                    if has_live:
-                        session["cancel_reentry"] = True
-                        session["status"] = "initial_open"
-                    else:
-                        session["status"] = "cancelled"
-            self._save()
-        return f"VISIONARIOS · cancelé {count} orden(es) pendiente(s); posiciones abiertas siguen activas."
+                return "VISIONARIOS · cancelación ambigua: responde al mensaje de la señal para identificar cuál cerrar."
+            if not candidates:
+                return "VISIONARIOS · no encontré una señal activa relacionada para cancelar."
+
+            session = candidates[0]
+            session["cancel_reentry"] = True
+            session["expert_cancel_pending"] = True
+            if not self._close_session(
+                session, "Cancelación del experto", notify_closures=False,
+            ):
+                self._save()
+                self._emit("visionarios_expert_cancel_failed", session)
+                return (
+                    "VISIONARIOS · MT5 no confirmó todos los cierres o cancelaciones; "
+                    "la operación sigue bajo supervisión y volveré a intentarlo."
+                )
+            self._emit(
+                "visionarios_expert_cancelled", session,
+                outcome="Cancelación del experto",
+            )
+            return (
+                "VISIONARIOS · cancelación del experto confirmada; cerré las posiciones "
+                "y cancelé las órdenes pendientes."
+            )
+
+    def _retry_expert_cancellation(self, session):
+        if not session.get("expert_cancel_pending"):
+            return False
+        session["cancel_reentry"] = True
+        if not self._close_session(
+            session, "Cancelación del experto", notify_closures=False,
+        ):
+            return False
+        self._emit(
+            "visionarios_expert_cancelled", session,
+            outcome="Cancelación del experto",
+        )
+        return True
 
     def update_targets(self, chat_id, group_name, targets, *, reply_to=None, direction=None):
         if not uses_visionarios_strategy(group_name) or not targets:
@@ -1415,6 +1432,7 @@ class VisionariosTradeManager:
             session["status"] = "cancelled"
             session["final_cause"] = str(cause)
             session["delete_pending_at"] = None
+            session.pop("expert_cancel_pending", None)
             for leg in session["initial"] + session["reentry_orders"] + session.get("race_losers", []):
                 if leg.get("pending") or leg.get("notified_exit"):
                     continue
@@ -2000,6 +2018,13 @@ class VisionariosTradeManager:
                         session["symbol"], session.get("account_login"),
                         session.get("account_server"),
                     )
+                    if session.get("expert_cancel_pending"):
+                        if self._retry_expert_cancellation(session):
+                            continue
+                        outcomes.append(
+                            f"{session['group']} · no se confirmó la cancelación del experto; "
+                            "reintentaré el cierre."
+                        )
                     if was_terminal:
                         recovery_role = self._terminal_recovery_role(session)
                         if not recovery_role:

@@ -1,5 +1,10 @@
 # Historial de versiones
 
+## 1.58 - 2026-12-22
+
+- Al confirmarse una cancelación del experto, cerrar posiciones activas y cancelar órdenes pendientes de la señal
+- Reintentar automáticamente cierres o cancelaciones que MT5 no confirme, sin permitir reentradas
+
 ## 1.57 - 2026-12-22
 
 - Esperar 60 segundos antes de ejecutar una cancelación del experto; descartar la cancelación si el mensaje se borra o llega otro mensaje que contiene «dentro»

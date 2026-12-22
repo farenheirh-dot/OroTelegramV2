@@ -1482,6 +1482,21 @@ class TelegramControlBot:
             if event_type == "visionarios_invalidated":
                 return (f"⛔️ <b>Señal invalidada</b>\n\n{common}\n"
                         "📋 <b>Detalle</b>: posiciones cerradas y órdenes pendientes canceladas.")
+            if event_type == "visionarios_expert_cancelled":
+                executed = any(
+                    leg.get("position_id") or leg.get("entry_price")
+                    for leg in event.get("legs") or []
+                )
+                detail = (
+                    "posiciones cerradas y órdenes pendientes canceladas."
+                    if executed
+                    else "entrada pendiente cancelada antes de activarse."
+                )
+                return (f"⛔️ <b>Señal cancelada por el experto</b>\n\n{common}\n"
+                        f"📋 <b>Detalle</b>: {detail}")
+            if event_type == "visionarios_expert_cancel_failed":
+                return (f"⚠️ <b>Cancelación del experto no confirmada</b>\n\n{common}\n"
+                        "MT5 no confirmó todos los cierres; OroTelegramV2 volverá a intentarlo.")
             if event_type == "visionarios_invalidation_failed":
                 return (f"⚠️ <b>Señal invalidada</b>\n\n{common}\n"
                         "⚠️ <b>Detalle</b>: MT5 no confirmó todos los cierres o cancelaciones; revisa las órdenes.")
@@ -2164,6 +2179,7 @@ class TelegramControlBot:
                                               int(item.get("message_id", 0)))
                                 if item.get("type") in {
                                     "visionarios_closed", "visionarios_cancelled",
+                                    "visionarios_expert_cancelled",
                                     "visionarios_invalidated", "visionarios_deleted",
                                 }:
                                     await self._freeze_signal_live_trackers(signal_key)

@@ -391,6 +391,43 @@ class TelegramControlFlowTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("Origen: sticker de Telegram", text)
 
+    def test_expert_cancel_notification_confirms_positions_and_orders_closed(self):
+        text = TelegramControlBot.format_trade_notification({
+            "type": "visionarios_expert_cancelled",
+            "strategy": "visionarios",
+            "side": "BUY",
+            "symbol": "XAUUSDm",
+            "group_name": "VISIONARIOS VIP",
+            "legs": [{"stage": "initial", "position_id": 901}],
+        })
+
+        self.assertIn("Señal cancelada por el experto", text)
+        self.assertIn("posiciones cerradas y órdenes pendientes canceladas", text)
+
+    def test_expert_cancel_failure_notification_says_it_will_retry(self):
+        text = TelegramControlBot.format_trade_notification({
+            "type": "visionarios_expert_cancel_failed",
+            "strategy": "visionarios",
+            "side": "BUY",
+            "symbol": "XAUUSDm",
+            "group_name": "VISIONARIOS VIP",
+        })
+
+        self.assertIn("Cancelación del experto no confirmada", text)
+        self.assertIn("volverá a intentarlo", text)
+
+    def test_expert_cancel_notification_distinguishes_pending_only_signal(self):
+        text = TelegramControlBot.format_trade_notification({
+            "type": "visionarios_expert_cancelled",
+            "strategy": "visionarios",
+            "side": "BUY",
+            "symbol": "XAUUSDm",
+            "group_name": "VISIONARIOS VIP",
+            "legs": [{"stage": "initial", "exit_reason": "cancelled"}],
+        })
+
+        self.assertIn("entrada pendiente cancelada antes de activarse", text)
+
     async def test_trade_notification_send_failure_is_reported_without_raising(self):
         on_status = Mock()
         bot = TelegramControlBot(
