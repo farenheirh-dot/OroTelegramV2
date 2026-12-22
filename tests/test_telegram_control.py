@@ -137,6 +137,58 @@ class TelegramControlFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("Máximo actualizado", bot._send_message.await_args.args[1])
 
+    async def test_pending_expiration_panel_shows_default_and_supported_command(self):
+        bot = TelegramControlBot(
+            token="12345:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO",
+            dispatch=lambda _action, _data: None,
+            on_status=lambda _status: None,
+            on_paired=lambda _token, _user_id: None,
+            authorized_user_id=123,
+        )
+        bot._dispatch = AsyncMock(return_value={
+            "ok": True, "pending_expiration_pips": 40.0,
+        })
+        bot._send_message = AsyncMock()
+
+        await bot._show_pending_expiration_pips(123)
+
+        text, keyboard = bot._send_message.call_args.args[1:]
+        self.assertIn("40.0 pips", text)
+        self.assertIn("/pending_pips 40", text)
+        self.assertEqual(
+            keyboard["inline_keyboard"][0][0]["callback_data"],
+            "pending_pips:set:35.0",
+        )
+        self.assertEqual(
+            keyboard["inline_keyboard"][0][1]["callback_data"],
+            "pending_pips:set:45.0",
+        )
+
+    async def test_pending_expiration_command_persists_requested_value(self):
+        bot = TelegramControlBot(
+            token="12345:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO",
+            dispatch=lambda _action, _data: None,
+            on_status=lambda _status: None,
+            on_paired=lambda _token, _user_id: None,
+            authorized_user_id=123,
+        )
+        bot._dispatch = AsyncMock(side_effect=[
+            {"ok": True, "text": "Vencimiento actualizado a 55.0 pips."},
+            {"ok": True, "pending_expiration_pips": 55.0},
+        ])
+        bot._send_message = AsyncMock()
+
+        await bot._handle_message({
+            "chat": {"id": 123, "type": "private"},
+            "from": {"id": 123},
+            "text": "/pending_pips 55",
+        })
+
+        bot._dispatch.assert_any_await(
+            "set_pending_expiration_pips", {"value": "55"},
+        )
+        self.assertIn("Vencimiento actualizado", bot._send_message.await_args.args[1])
+
     async def test_cruise_mode_panel_shows_persistent_setting_and_toggle_action(self):
         bot = TelegramControlBot(
             token="12345:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO",

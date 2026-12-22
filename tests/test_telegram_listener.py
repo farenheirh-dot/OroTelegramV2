@@ -5,8 +5,11 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 from telegram_listener import (
+    CANCEL_CONFIRMATION_GRACE_SECONDS,
+    _contains_dentro_word,
     TelegramMonitor,
     _is_sticker_media,
     _derive_signal_capture_indices,
@@ -20,6 +23,82 @@ from telegram_listener import (
     extract_text_tp_hit,
 )
 from trade_history import TradeHistory
+
+
+class CancellationConfirmationTests(unittest.TestCase):
+    def test_dentro_matches_as_a_word_in_a_new_message(self):
+        self.assertTrue(_contains_dentro_word("Ahora sí estamos DENTRO, activen"))
+        self.assertFalse(_contains_dentro_word("quedó adentro"))
+        self.assertFalse(_contains_dentro_word("dentrode"))
+
+    def test_inside_confirmation_only_cancels_same_chat_tasks_before_deadline(self):
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        active = Mock()
+        active.done.return_value = False
+        expired = Mock()
+        expired.done.return_value = False
+        other_chat = Mock()
+        other_chat.done.return_value = False
+        active_key = (-1001, 21)
+        expired_key = (-1001, 22)
+        other_chat_key = (-1002, 23)
+        monitor.pending_cancel_message_tasks = {
+            active_key: active,
+            expired_key: expired,
+            other_chat_key: other_chat,
+        }
+        monitor.pending_cancel_message_deadlines = {
+            active_key: 70.0,
+            expired_key: 9.0,
+            other_chat_key: 70.0,
+        }
+
+        with patch(
+            "telegram_listener.asyncio.get_running_loop",
+            return_value=SimpleNamespace(time=lambda: 10.0),
+        ):
+            canceled = monitor._cancel_pending_cancellations_for_dentro(-1001)
+
+        self.assertEqual(canceled, 1)
+        active.cancel.assert_called_once()
+        expired.cancel.assert_not_called()
+        other_chat.cancel.assert_not_called()
+        self.assertNotIn(active_key, monitor.pending_cancel_message_tasks)
+        self.assertIn(expired_key, monitor.pending_cancel_message_tasks)
+        self.assertIn(other_chat_key, monitor.pending_cancel_message_tasks)
+
+
+class CancellationConfirmationFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_text_is_processed_after_the_full_grace_period(self):
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        monitor.pending_cancel_message_tasks = {}
+        monitor.pending_cancel_message_deadlines = {}
+        monitor.telegram_update_lock = asyncio.Lock()
+        monitor.events = queue.Queue()
+        monitor.visionarios_manager = SimpleNamespace(
+            cancel_text=Mock(return_value="cancelled"),
+        )
+
+        with patch(
+            "telegram_listener.asyncio.sleep",
+            new=AsyncMock(),
+        ) as sleep:
+            monitor._stage_pending_cancellation(
+                -1001, "VISIONARIOS VIP", 21, "CANCELEN", 15,
+            )
+            task = monitor.pending_cancel_message_tasks[(-1001, 21)]
+            await task
+
+        sleep.assert_awaited_once_with(CANCEL_CONFIRMATION_GRACE_SECONDS)
+        monitor.visionarios_manager.cancel_text.assert_called_once_with(
+            -1001, "VISIONARIOS VIP", "CANCELEN", reply_to=15,
+        )
+        self.assertEqual(
+            monitor.events.get_nowait(),
+            ("trade_status", "cancelled"),
+        )
+        self.assertNotIn((-1001, 21), monitor.pending_cancel_message_tasks)
+        self.assertNotIn((-1001, 21), monitor.pending_cancel_message_deadlines)
 
 
 class ListenerStartupTests(unittest.IsolatedAsyncioTestCase):

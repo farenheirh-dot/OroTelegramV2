@@ -19,29 +19,46 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 
 ## Inicio desde cualquier red (sin VPN ni Wi-Fi compartida)
 
+### Configuración gratuita del punto de conexión estable
+
+La dirección gratuita `workers.dev` funciona como intermediario: OroTelegramV2 publica en KV la URL temporal de Quick Tunnel al iniciar, y el Worker reenvía a esa URL las consultas de OroTradeWidget. El celular conserva una sola dirección; no necesita recibir el enlace nuevo del PC.
+
+1. En Cloudflare, abre **Workers & Pages** y crea un Worker llamado, por ejemplo, `orotelegramv2-bridge`. Activa su subdominio `workers.dev`.
+2. En el editor del Worker, reemplaza el contenido por [`worker/src/index.js`](worker/src/index.js) y despliega.
+3. Crea un namespace de **Workers KV**, por ejemplo `OroBridgeState`.
+4. En el Worker, abre **Settings → Bindings → Add → KV namespace**. Usa `BRIDGE_STATE` como variable y selecciona `OroBridgeState`; vuelve a desplegar.
+5. Abre OroTelegramV2 en el PC y ve a **Ajustes → Configurar enlace automático**. Pulsa **COPIAR** junto a la clave `BRIDGE_PUBLISH_TOKEN`. Si aún no tenías una, el programa la genera y guarda localmente. Puedes cancelar el diálogo mientras terminas el Worker.
+6. En el Worker, abre **Settings → Variables and Secrets** y añade estos dos secretos:
+   - `MOBILE_API_TOKEN`: el token de acceso que OroTelegramV2 muestra en **Conexión APK · solo lectura**.
+   - `BRIDGE_PUBLISH_TOKEN`: la clave copiada desde el panel del PC.
+   Guarda y despliega el Worker. Nunca pongas estos valores en el código del Worker ni los compartas.
+7. Copia la URL pública del Worker, con formato `https://orotelegramv2-bridge.<tu-subdominio>.workers.dev`. En OroTelegramV2, vuelve a **Configurar enlace automático**, pega esa URL en el campo **Host del Worker**, y pulsa **GUARDAR WORKER**.
+8. El PC publicará automáticamente en el Worker su enlace de Quick Tunnel actual. El panel debe indicar **Conexión automática lista** y mostrar la URL estable `workers.dev`.
+
 ### En el PC
 
 1. Abre MT5 y confirma que la cuenta esté conectada.
 2. Abre OroTelegramV2 con `Iniciar OroTelegramV2.bat`. La API y el túnel se inician junto con el programa.
-3. En el panel **Conexión APK · solo lectura**, copia la dirección HTTPS y el token.
+3. Mantén OroTelegramV2 abierto. Al iniciar, creará un Quick Tunnel y publicará su enlace vigente en el Worker configurado.
+4. En el panel **Conexión APK · solo lectura**, copia la URL estable del Worker y el token de acceso de la API.
 
 Se requiere Python 3 de 64 bits. MT5 debe estar instalado y abierto en el PC.
 
 ### En Android
 
 1. Instala el APK adjunto a la Release más reciente de OroTelegramV2.
-2. En la app, pega la dirección `https://....trycloudflare.com` y el token mostrado por OroTelegramV2; pulsa **Conectar · cada 3 s**.
+2. En **Configuración**, pega la dirección HTTPS estable `workers.dev` y el token `MOBILE_API_TOKEN`; pulsa **Conectar · cada 3 s**. Esta configuración se conserva aunque se cierre la app.
 3. Acepta las notificaciones y permite que OroTradeWidget se muestre en la pantalla bloqueada.
 4. Mantén pulsada la pantalla de inicio, abre **Widgets** y añade **OroTradeWidget · Cuadrado** o **OroTradeWidget · Horizontal**.
 5. En la app, pulsa **Personalizar widgets**, prueba los fondos y pulsa **Aplicar** para actualizar ambos formatos.
 6. En HiOS, permite mostrar contenido de notificaciones en la pantalla bloqueada y deja OroTradeWidget sin restricciones de batería.
 7. La versión instalada aparece al final de la pantalla principal. Para actualizar, pulsa **Buscar actualización** y confirma la instalación cuando Android lo solicite.
 
-El celular puede estar en datos móviles o en otra Wi-Fi. El PC, MT5 y OroTelegramV2 deben permanecer activos y con Internet.
+El celular puede estar en datos móviles o en otra Wi-Fi. El PC, MT5 y OroTelegramV2 deben permanecer activos y con Internet. Al reiniciar OroTelegramV2, el Worker recibe automáticamente la nueva URL temporal; no hay que cambiar la configuración del celular. KV puede tardar un poco en propagar el cambio y OroTradeWidget volverá a consultar cada 3 segundos.
 
-Este es un **Quick Tunnel temporal para pruebas**: el enlace cambia al reiniciar el túnel y deja de funcionar cuando cierras la consola. Cloudflare permite usarlo sin cuenta ni dominio, pero lo destina a pruebas/desarrollo y no garantiza disponibilidad continua. [Documentación oficial de Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+El intermediario y KV tienen límites gratuitos publicados por Cloudflare: actualmente 100.000 solicitudes Worker/día, 100.000 lecturas KV/día y 1.000 escrituras KV/día. Un celular consultando cada 3 segundos genera alrededor de 28.800 lecturas/solicitudes al día. Los límites pueden cambiar. [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) · [KV pricing](https://developers.cloudflare.com/kv/platform/pricing/) · [`workers.dev`](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)
 
-El enlace es público, pero la API de operaciones exige el token aleatorio generado por el puente. No compartas el token. La conexión HTTPS termina en Cloudflare y el túnel lleva la solicitud al PC. Detén el túnel cuando no lo uses. No abras puertos del router ni compartas credenciales de MT5.
+El Worker es público, pero exige `MOBILE_API_TOKEN` para el seguimiento y `BRIDGE_PUBLISH_TOKEN` para actualizar la dirección del PC. No compartas ninguno. El Worker y el túnel solo exponen la API de lectura; no reciben credenciales de MT5 ni ejecutan operaciones. No abras puertos del router. Quick Tunnels son gratuitos para pruebas/desarrollo y Cloudflare no garantiza disponibilidad continua; [documentación oficial](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
 
 ## Pantalla bloqueada
 

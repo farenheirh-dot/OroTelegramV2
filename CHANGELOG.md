@@ -1,5 +1,11 @@
 # Historial de versiones
 
+## 1.57 - 2026-12-22
+
+- Esperar 60 segundos antes de ejecutar una cancelación del experto; descartar la cancelación si el mensaje se borra o llega otro mensaje que contiene «dentro»
+- Permitir configurar el umbral de caducidad de entradas pendientes, con 40 pips por defecto
+- Exponer la configuración de caducidad en el panel de PC y el menú privado del bot de Telegram
+
 ## 1.56 - 2026-12-17
 
 - Integrar en el panel la API de solo lectura para la APK y el enlace HTTPS temporal de Cloudflare

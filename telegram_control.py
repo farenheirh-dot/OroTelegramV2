@@ -250,6 +250,16 @@ class TelegramControlBot:
                 await self._show_entry_pips(chat_id, self._result_text(result))
             else:
                 await self._show_entry_pips(chat_id)
+        elif name == "/pending_pips":
+            if argument:
+                result = await self._dispatch(
+                    "set_pending_expiration_pips", {"value": argument},
+                )
+                await self._show_pending_expiration_pips(
+                    chat_id, self._result_text(result),
+                )
+            else:
+                await self._show_pending_expiration_pips(chat_id)
         elif name == "/history":
             await self._show_history(chat_id)
         elif name == "/scheduled":
@@ -375,6 +385,16 @@ class TelegramControlBot:
                 "set_entry_pips", {"value": value},
             )
             await self._show_entry_pips(chat_id, self._result_text(result))
+        elif data == "pending_pips":
+            await self._show_pending_expiration_pips(chat_id)
+        elif data.startswith("pending_pips:set:"):
+            value = data.split(":", 2)[2]
+            result = await self._dispatch(
+                "set_pending_expiration_pips", {"value": value},
+            )
+            await self._show_pending_expiration_pips(
+                chat_id, self._result_text(result),
+            )
         elif data == "trade":
             result = await self._dispatch("trade_details")
             await self._send_message(chat_id, self._result_text(result), self._keyboard([[("Menú", "home")]]))
@@ -768,10 +788,40 @@ class TelegramControlBot:
             [("Copia DEMO", "copy"), ("Operación", "trade")],
             [("Modo Crucero", "cruise_mode")],
             [("Pips entrada", "entry_pips")],
+            [("Caducidad pendiente", "pending_pips")],
             [("Resultados", "results"), ("Historial", "history")],
             [("Saldo", "balance"), ("Historial saldo", "balance_history")],
             [("Mensajes recientes", "recent")],
             [("Ayuda", "help")],
+        ])
+        await self._send_message(chat_id, text, keyboard)
+
+    async def _show_pending_expiration_pips(
+        self, chat_id: int, notice: str = "",
+    ) -> None:
+        result = await self._dispatch("pending_expiration_pips_state")
+        if not result.get("ok", True) or "pending_expiration_pips" not in result:
+            await self._send_message(
+                chat_id, self._result_text(result),
+                self._keyboard([[("Menú", "home")]]),
+            )
+            return
+        expiration = float(result["pending_expiration_pips"])
+        down = max(0.0, round(expiration - 5.0, 1))
+        up = min(1000.0, round(expiration + 5.0, 1))
+        prefix = f"{notice}\n\n" if notice else ""
+        text = (
+            f"{prefix}Caducidad de entradas pendientes: "
+            f"<b>{expiration:.1f} pips</b>.\n"
+            "Cancela la orden programada si el precio se aleja a favor esa distancia "
+            "antes de que se active. Rango permitido: 0–1000 pips.\n\n"
+            "Ajusta en pasos de 5 aquí o envía /pending_pips 40 "
+            "para indicar un valor con un decimal."
+        )
+        keyboard = self._keyboard([
+            [("−5", f"pending_pips:set:{down:.1f}"),
+             ("+5", f"pending_pips:set:{up:.1f}")],
+            [("Menú", "home")],
         ])
         await self._send_message(chat_id, text, keyboard)
 
@@ -1085,6 +1135,7 @@ class TelegramControlBot:
             "/menu · abrir módulos\n"
             "/status · consultar estado\n"
             "/entry_pips 10.5 · máximo de entrada inmediata (0–15)\n"
+            "/pending_pips 40 · caducidad de pendientes en pips (0–1000)\n"
             "/history · historial de señales\n"
             "/scheduled · señales programadas\n"
             "/balance · consultar saldo de seguimiento\n"
@@ -1513,7 +1564,7 @@ class TelegramControlBot:
                 cancelled_stages = {
                     str(leg.get("stage") or "initial")
                     for leg in event.get("legs") or []
-                    if leg.get("exit_reason") in {"expired_40_pips", "cancelled", "target_before_fill"}
+                    if leg.get("exit_reason") in {"expired_favorable_pips", "cancelled", "target_before_fill"}
                 }
                 if cancelled_stages >= {"initial", "reentry"}:
                     title = "Entrada y reentrada pendientes canceladas"

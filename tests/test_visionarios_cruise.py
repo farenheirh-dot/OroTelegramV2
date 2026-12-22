@@ -24,6 +24,10 @@ class CruiseModeTests(unittest.TestCase):
                     json.dumps({"cruise_enabled": False}), encoding="utf-8",
                 )
                 self.assertFalse(VisionariosTradeManager._load_cruise_enabled())
+                self.assertEqual(
+                    VisionariosTradeManager._load_settings()["pending_expiration_pips"],
+                    40.0,
+                )
 
     def test_set_preference_persists_and_returns_current_value(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -38,6 +42,7 @@ class CruiseModeTests(unittest.TestCase):
                     {
                         "cruise_enabled": False,
                         "max_immediate_entry_pips": 9.0,
+                        "pending_expiration_pips": 40.0,
                     },
                 )
                 self.assertTrue(manager.set_cruise_enabled(True))
@@ -55,12 +60,35 @@ class CruiseModeTests(unittest.TestCase):
                 )
                 settings = json.loads(settings_file.read_text(encoding="utf-8"))
                 self.assertEqual(settings["max_immediate_entry_pips"], 10.5)
+                self.assertEqual(settings["pending_expiration_pips"], 40.0)
                 self.assertFalse(settings["cruise_enabled"])
                 with self.assertRaises(ValueError):
                     manager.set_max_immediate_entry_pips(15.1)
                 with self.assertRaises(ValueError):
                     manager.set_max_immediate_entry_pips(10.55)
                 self.assertEqual(manager.max_immediate_entry_pips, 10.5)
+
+    def test_pending_expiration_limit_persists_independently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_file = Path(directory) / "visionarios_settings.json"
+            manager = VisionariosTradeManager.__new__(VisionariosTradeManager)
+            manager.lock = threading.RLock()
+            manager.cruise_enabled = True
+            manager.max_immediate_entry_pips = 9.0
+            manager.pending_expiration_pips = 40.0
+            with patch("visionarios.CRUISE_SETTINGS_FILE", settings_file):
+                self.assertEqual(
+                    manager.set_pending_expiration_pips("52,5"), 52.5,
+                )
+                settings = json.loads(settings_file.read_text(encoding="utf-8"))
+                self.assertEqual(settings["pending_expiration_pips"], 52.5)
+                self.assertEqual(settings["max_immediate_entry_pips"], 9.0)
+                self.assertTrue(settings["cruise_enabled"])
+                with self.assertRaises(ValueError):
+                    manager.set_pending_expiration_pips(1000.1)
+                with self.assertRaises(ValueError):
+                    manager.set_pending_expiration_pips(52.55)
+                self.assertEqual(manager.pending_expiration_pips, 52.5)
 
     def test_entry_action_uses_configured_threshold_and_original_signal_price(self):
         self.assertEqual(
@@ -81,6 +109,10 @@ class CruiseModeTests(unittest.TestCase):
         self.assertTrue(pending_expired("BUY", 2000, 2004))
         self.assertTrue(pending_expired("SELL", 2000, 1996))
         self.assertFalse(pending_expired("BUY", 2000, 2003.99))
+        self.assertTrue(pending_expired("BUY", 2000, 2005, 50))
+        self.assertFalse(pending_expired("BUY", 2000, 2004.99, 50))
+        self.assertTrue(pending_expired("SELL", 2000, 1995, 50))
+        self.assertFalse(pending_expired("SELL", 2000, 1995.01, 50))
 
     def test_disabled_cruise_uses_signal_tp_only_at_100_pips_or_more(self):
         self.assertEqual(cruise_action_at_100(True, 80), "cruise")

@@ -30,6 +30,9 @@ VISIONARIOS_GROUP_NAMES = ("VISIONARIOS VIP", "PRUEBA ALERTAS")
 PIPS_PER_PRICE_UNIT = 10.0
 CRUISE_SETTINGS_FILE = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2" / "visionarios_settings.json"
 DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS = 9.0
+DEFAULT_PENDING_EXPIRATION_PIPS = 40.0
+MAX_PENDING_EXPIRATION_PIPS = 1000.0
+PENDING_EXPIRATION_EXIT_REASON = "expired_favorable_pips"
 
 
 def normalize_group_name(name: str | None) -> str:
@@ -163,10 +166,13 @@ def entry_action(
     }
 
 
-def pending_expired(direction: str, reference_price: float, quote: float) -> bool:
+def pending_expired(
+    direction: str, reference_price: float, quote: float,
+    expiration_pips: float = DEFAULT_PENDING_EXPIRATION_PIPS,
+) -> bool:
     side = str(direction).upper()
     favorable = (float(quote) - float(reference_price)) if side == "BUY" else (float(reference_price) - float(quote))
-    return favorable >= price_delta_for_pips(40)
+    return favorable >= price_delta_for_pips(expiration_pips)
 
 
 def cruise_action_at_100(cruise_enabled: bool, signal_tp_pips: float | None) -> str:
@@ -209,6 +215,7 @@ class VisionariosTradeManager:
         settings = self._load_settings()
         self.cruise_enabled = settings["cruise_enabled"]
         self.max_immediate_entry_pips = settings["max_immediate_entry_pips"]
+        self.pending_expiration_pips = settings["pending_expiration_pips"]
 
     @staticmethod
     def _load_settings() -> dict:
@@ -226,15 +233,28 @@ class VisionariosTradeManager:
                         maximum = DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS
                 except (TypeError, ValueError):
                     maximum = DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS
+                try:
+                    expiration = float(settings.get(
+                        "pending_expiration_pips",
+                        DEFAULT_PENDING_EXPIRATION_PIPS,
+                    ))
+                    if (not math.isfinite(expiration) or expiration < 0
+                            or expiration > MAX_PENDING_EXPIRATION_PIPS
+                            or abs(expiration * 10 - round(expiration * 10)) > 1e-8):
+                        expiration = DEFAULT_PENDING_EXPIRATION_PIPS
+                except (TypeError, ValueError):
+                    expiration = DEFAULT_PENDING_EXPIRATION_PIPS
                 return {
                     "cruise_enabled": bool(settings.get("cruise_enabled", True)),
                     "max_immediate_entry_pips": round(maximum, 1),
+                    "pending_expiration_pips": round(expiration, 1),
                 }
         except (OSError, ValueError, TypeError):
             pass
         return {
             "cruise_enabled": True,
             "max_immediate_entry_pips": DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS,
+            "pending_expiration_pips": DEFAULT_PENDING_EXPIRATION_PIPS,
         }
 
     @staticmethod
@@ -249,6 +269,10 @@ class VisionariosTradeManager:
         settings["max_immediate_entry_pips"] = getattr(
             self, "max_immediate_entry_pips",
             settings["max_immediate_entry_pips"],
+        )
+        settings["pending_expiration_pips"] = getattr(
+            self, "pending_expiration_pips",
+            settings["pending_expiration_pips"],
         )
         settings.update(updates)
         CRUISE_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -288,6 +312,30 @@ class VisionariosTradeManager:
                 self.max_immediate_entry_pips = previous
                 raise
         return maximum
+
+    def set_pending_expiration_pips(self, value) -> float:
+        try:
+            expiration = float(str(value).strip().replace(",", "."))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Ingresa un vencimiento válido entre 0 y 1000 pips."
+            ) from exc
+        if (not math.isfinite(expiration) or expiration < 0
+                or expiration > MAX_PENDING_EXPIRATION_PIPS
+                or abs(expiration * 10 - round(expiration * 10)) > 1e-8):
+            raise ValueError(
+                "El vencimiento debe estar entre 0 y 1000 pips y usar como máximo un decimal."
+            )
+        expiration = round(expiration, 1)
+        with self.lock:
+            previous = self.pending_expiration_pips
+            self.pending_expiration_pips = expiration
+            try:
+                self._save_settings(pending_expiration_pips=expiration)
+            except OSError:
+                self.pending_expiration_pips = previous
+                raise
+        return expiration
 
     def _load(self):
         try:
@@ -1520,11 +1568,14 @@ class VisionariosTradeManager:
                             self._emit("visionarios_reentry_cancelled", session, leg)
                     return
             quote = nowquote[1] if session["side"] == "BUY" else nowquote[0]
-            if pending_expired(session["side"], pending_ref, quote):
+            if pending_expired(
+                session["side"], pending_ref, quote,
+                self.pending_expiration_pips,
+            ):
                 favorable = ((quote-pending_ref) if session["side"] == "BUY"
                              else (pending_ref-quote)) * PIPS_PER_PRICE_UNIT
                 if self._cancel_order(leg):
-                    leg["exit_reason"] = "expired_40_pips"
+                    leg["exit_reason"] = PENDING_EXPIRATION_EXIT_REASON
                     if session.get("race_active"):
                         session["race_active"] = False
                         if leg.get("stage") == "reentry":
@@ -2018,7 +2069,7 @@ class VisionariosTradeManager:
                             session["cancel_reentry"] = True
                         elif session.get("cancel_reentry"):
                             session["status"] = "initial_open"
-                        if initial and all(leg.get("exit_reason") in {"expired_40_pips", "cancelled", "target_before_fill"}
+                        if initial and all(leg.get("exit_reason") in {PENDING_EXPIRATION_EXIT_REASON, "cancelled", "target_before_fill"}
                                            for leg in initial) and not any(
                                                mt5.positions_get(ticket=int(leg.get("ticket", 0) or 0)) for leg in initial
                                            ):
@@ -2058,7 +2109,7 @@ class VisionariosTradeManager:
                                    else "visionarios_reentry_opened", session)
                     pending_all=session["initial"]+session["reentry_orders"]
                     if session.get("reentry_orders") and all(
-                        leg.get("exit_reason") in {"expired_40_pips", "cancelled", "target_before_fill"} and not leg.get("pending")
+                        leg.get("exit_reason") in {PENDING_EXPIRATION_EXIT_REASON, "cancelled", "target_before_fill"} and not leg.get("pending")
                         for leg in session["reentry_orders"]
                     ) and not any(mt5.positions_get(ticket=int(leg.get("ticket", 0) or 0)) for leg in session["reentry_orders"]):
                         initial_has_execution = any(

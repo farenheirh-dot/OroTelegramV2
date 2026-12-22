@@ -25,7 +25,9 @@ import unicodedata
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import URLError
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 try:
     from telethon import TelegramClient, events
@@ -87,12 +89,33 @@ from visionarios import (
 
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2"
+CANCEL_CONFIRMATION_GRACE_SECONDS = 60.0
 SESSION_FILE = APP_DIR / "telegram_user"
 MEDIA_DIR = APP_DIR / "media"
 UI_PREFERENCES_FILE = APP_DIR / "ui_preferences.json"
 STICKER_TEMPLATE_DIR = Path(__file__).resolve().parent / "sticker_templates"
 STICKER_ACTIONS_FILE = APP_DIR / "sticker_actions.json"
 GROUP_RULES_FILE = APP_DIR / "group_rules.json"
+MOBILE_WORKER_URL_FILE = APP_DIR / "mobile_widget_worker.url"
+MOBILE_WORKER_PUBLISH_TOKEN_FILE = APP_DIR / "mobile_widget_worker.token"
+MOBILE_WORKER_REFRESH_MS = 12 * 60 * 60 * 1000
+
+
+def _normalize_mobile_worker_url(value: str) -> str:
+    parsed = urlparse(value.strip())
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or not parsed.hostname.lower().endswith(".workers.dev")
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("Usa la URL HTTPS del Worker, por ejemplo https://mi-puente.mi-cuenta.workers.dev.")
+    return f"https://{parsed.netloc}".rstrip("/")
+
 
 CONFIGURATION_STATUS = {
     "unconfigured": ("○ SIN CONFIGURAR", "message"),
@@ -125,6 +148,11 @@ def _is_manual_breakeven_text(text):
 def _is_cancel_signal_text(text):
     normalized = unicodedata.normalize("NFKC", str(text or "")).upper()
     return bool(re.search(r"\b(?:CANCELADA|CANCELEN)\b", normalized))
+
+
+def _contains_dentro_word(text):
+    normalized = unicodedata.normalize("NFKC", str(text or "")).casefold()
+    return bool(re.search(r"\bdentro\b", normalized))
 
 
 def _is_invalidation_text(text):
@@ -639,8 +667,8 @@ class TelegramMonitor:
         MEDIA_DIR.mkdir(parents=True, exist_ok=True)
         self.root = tk.Tk()
         self.root.title("OroTelegramV2 · Visionarios · Lector de señales")
-        self.root.geometry("1200x710")
-        self.root.minsize(900, 600)
+        self.root.geometry("1360x860")
+        self.root.minsize(1100, 700)
         self.root.configure(bg="#10151b")
         self.theme_mode = self._load_theme_mode()
         self.screen_capture_enabled = self._load_screen_capture_preference()
@@ -658,6 +686,7 @@ class TelegramMonitor:
         self.message_handlers: dict[int, object] = {}
         self.edited_handlers: dict[int, object] = {}
         self.pending_cancel_message_tasks: dict[tuple[int, int], asyncio.Task] = {}
+        self.pending_cancel_message_deadlines: dict[tuple[int, int], float] = {}
         self.deletion_handler = None
         self.telegram_update_lock = None
         self.mt5_monitor_task = None
@@ -675,11 +704,22 @@ class TelegramMonitor:
             value=(f"{self.visionarios_manager.max_immediate_entry_pips:.1f}"
                    if self.visionarios_manager else "9.0"),
         )
+        self.pending_expiration_pips_var = tk.StringVar(
+            value=(f"{self.visionarios_manager.pending_expiration_pips:.1f}"
+                   if self.visionarios_manager else "40.0"),
+        )
         self.trade_history = TradeHistory()
         self.mobile_httpd = None
         self.mobile_tunnel = None
         self.mobile_token = self._load_mobile_widget_token()
-        self.mobile_url = ""
+        self.mobile_worker_url = self._load_mobile_worker_url()
+        self.mobile_worker_publish_token = self._load_mobile_worker_publish_token()
+        self.mobile_tunnel_url = ""
+        self.mobile_url = (
+            self.mobile_worker_url
+            if self.mobile_worker_url and self.mobile_worker_publish_token
+            else ""
+        )
         self.mobile_bridge_status = "Iniciando conexión para la APK…"
         self.mobile_token_visible = False
         self.group_rules_error = None
@@ -723,6 +763,7 @@ class TelegramMonitor:
         self._restore_control_bot_config()
         self._start_mobile_widget_access()
         self.root.after(1000, self._refresh_mobile_widget_status)
+        self.root.after(MOBILE_WORKER_REFRESH_MS, self._refresh_mobile_worker_registration)
         self.root.after(150, self._drain_events)
         self.root.after(700, self._start_saved_control_bot)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -742,10 +783,180 @@ class TelegramMonitor:
         path.write_text(value, encoding="utf-8")
         return value
 
+    @staticmethod
+    def _load_mobile_worker_url() -> str:
+        try:
+            return _normalize_mobile_worker_url(
+                MOBILE_WORKER_URL_FILE.read_text(encoding="utf-8"),
+            )
+        except (OSError, ValueError):
+            return ""
+
+    @staticmethod
+    def _load_mobile_worker_publish_token() -> str:
+        try:
+            token = MOBILE_WORKER_PUBLISH_TOKEN_FILE.read_text(encoding="utf-8").strip()
+            return token if len(token) >= 32 else ""
+        except OSError:
+            return ""
+
+    def _configure_mobile_worker(self) -> None:
+        if not self.mobile_worker_publish_token:
+            self.mobile_worker_publish_token = secrets.token_urlsafe(36)
+            try:
+                APP_DIR.mkdir(parents=True, exist_ok=True)
+                MOBILE_WORKER_PUBLISH_TOKEN_FILE.write_text(
+                    self.mobile_worker_publish_token, encoding="utf-8",
+                )
+            except OSError as exc:
+                messagebox.showerror(
+                    "No se pudo crear la clave de publicación", str(exc), parent=self.root,
+                )
+                self.mobile_worker_publish_token = ""
+                return
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Conexión automática gratuita")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.configure(bg="#101817")
+        dialog.grab_set()
+        panel = tk.Frame(dialog, bg="#101817", padx=18, pady=16)
+        panel.pack(fill="both", expand=True)
+        tk.Label(
+            panel,
+            text=(
+                "El Worker debe tener un KV BRIDGE_STATE y los secretos "
+                "MOBILE_API_TOKEN y BRIDGE_PUBLISH_TOKEN."
+            ),
+            bg="#101817", fg="#c7d4cd", wraplength=430, justify="left",
+            font=("Segoe UI", 9),
+        ).pack(fill="x", pady=(0, 10))
+        tk.Label(
+            panel, text="HOST DEL WORKER HTTPS (.workers.dev)", bg="#101817", fg="#9aada4",
+            font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w")
+        worker_url_entry = tk.Entry(
+            panel, bg="#080d0c", fg="#edf4ef", insertbackground="white",
+            relief="flat", font=("Segoe UI", 9), width=54,
+        )
+        worker_url_entry.pack(fill="x", pady=(3, 9), ipady=4)
+        worker_url_entry.insert(0, self.mobile_worker_url)
+        tk.Label(
+            panel, text="CLAVE BRIDGE_PUBLISH_TOKEN", bg="#101817", fg="#9aada4",
+            font=("Segoe UI", 8, "bold"),
+        ).pack(anchor="w")
+        token_row = tk.Frame(panel, bg="#101817")
+        token_row.pack(fill="x", pady=(3, 4))
+        publish_token_entry = tk.Entry(
+            token_row, bg="#080d0c", fg="#edf4ef", insertbackground="white",
+            relief="flat", font=("Segoe UI", 9), show="•",
+        )
+        publish_token_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        publish_token_entry.insert(0, self.mobile_worker_publish_token)
+        tk.Button(
+            token_row, text="COPIAR",
+            command=lambda: self._copy_mobile_worker_publish_token(
+                publish_token_entry.get().strip(),
+            ),
+            bg="#344454", activebackground="#405363", fg="white",
+            relief="flat", padx=7, font=("Segoe UI", 7, "bold"),
+        ).pack(side="left", padx=(5, 0))
+        tk.Label(
+            panel,
+            text=(
+                "Copia esta clave al secreto BRIDGE_PUBLISH_TOKEN del Worker. "
+                "MOBILE_API_TOKEN debe ser el token que se copia a OroTradeWidget."
+            ),
+            bg="#101817", fg="#9aada4", wraplength=430, justify="left",
+            font=("Segoe UI", 8),
+        ).pack(fill="x", pady=(0, 10))
+        buttons = tk.Frame(panel, bg="#101817")
+        buttons.pack(fill="x")
+
+        def save_configuration() -> None:
+            try:
+                worker_url = _normalize_mobile_worker_url(worker_url_entry.get())
+                publish_token = publish_token_entry.get().strip()
+                if len(publish_token) < 32:
+                    raise ValueError("La clave BRIDGE_PUBLISH_TOKEN debe tener al menos 32 caracteres.")
+                APP_DIR.mkdir(parents=True, exist_ok=True)
+                MOBILE_WORKER_PUBLISH_TOKEN_FILE.write_text(publish_token, encoding="utf-8")
+                MOBILE_WORKER_URL_FILE.write_text(worker_url, encoding="utf-8")
+            except (OSError, ValueError) as exc:
+                messagebox.showerror("Configuración no guardada", str(exc), parent=dialog)
+                return
+            self.mobile_worker_url = worker_url
+            self.mobile_worker_publish_token = publish_token
+            self.mobile_url = worker_url
+            self.mobile_bridge_status = "Conexión automática configurada · esperando el túnel del PC…"
+            dialog.destroy()
+            if self.mobile_tunnel_url:
+                threading.Thread(
+                    target=self._publish_mobile_tunnel_url,
+                    args=(self.mobile_tunnel_url,),
+                    daemon=True,
+                ).start()
+            elif not self.mobile_tunnel or self.mobile_tunnel.poll() is not None:
+                self._start_mobile_widget_access()
+
+        def use_temporary_tunnel() -> None:
+            if not messagebox.askyesno(
+                "Desactivar conexión automática",
+                "El celular volverá a necesitar el enlace temporal nuevo después de cada inicio.",
+                parent=dialog,
+            ):
+                return
+            try:
+                MOBILE_WORKER_URL_FILE.unlink(missing_ok=True)
+                MOBILE_WORKER_PUBLISH_TOKEN_FILE.unlink(missing_ok=True)
+            except OSError as exc:
+                messagebox.showerror("No se pudo cambiar la conexión", str(exc), parent=dialog)
+                return
+            self.mobile_worker_url = ""
+            self.mobile_worker_publish_token = ""
+            self.mobile_url = self.mobile_tunnel_url
+            self.mobile_bridge_status = (
+                "Enlace temporal listo · configura este enlace en OroTradeWidget."
+                if self.mobile_tunnel_url else "Esperando enlace HTTPS temporal de Cloudflare…"
+            )
+            dialog.destroy()
+
+        tk.Button(
+            buttons, text="GUARDAR WORKER", command=save_configuration,
+            bg="#50dea0", activebackground="#69e8ad", fg="#07110d",
+            relief="flat", padx=10, pady=6, font=("Segoe UI", 8, "bold"),
+        ).pack(side="right")
+        tk.Button(
+            buttons, text="CANCELAR", command=dialog.destroy,
+            bg="#344454", activebackground="#405363", fg="white",
+            relief="flat", padx=10, pady=6, font=("Segoe UI", 8, "bold"),
+        ).pack(side="right", padx=(0, 6))
+        tk.Button(
+            buttons, text="USAR ENLACE TEMPORAL", command=use_temporary_tunnel,
+            bg="#344454", activebackground="#405363", fg="white",
+            relief="flat", padx=10, pady=6, font=("Segoe UI", 8, "bold"),
+        ).pack(side="left")
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        worker_url_entry.focus_set()
+
+    def _copy_mobile_worker_publish_token(self, token: str) -> None:
+        if not token:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(token)
+        self.mobile_bridge_status = "Clave BRIDGE_PUBLISH_TOKEN copiada."
+        if hasattr(self, "mobile_status_label"):
+            self.mobile_status_label.configure(text=self.mobile_bridge_status, fg="#57d99a")
+
     def _mobile_status_payload(self) -> dict:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        terminal = mt5.terminal_info() if mt5 is not None else None
-        account = mt5.account_info() if mt5 is not None else None
+        mt5_error = ""
+        try:
+            terminal = mt5.terminal_info() if mt5 is not None else None
+            account = mt5.account_info() if mt5 is not None else None
+        except Exception as exc:
+            terminal = account = None
+            mt5_error = f" · Error MT5: {exc}"
         if terminal is None or account is None or not bool(getattr(terminal, "connected", True)):
             return {"ok": False, "error": "MT5 desconectado en este PC", "trades": [], "updated": now}
         try:
@@ -839,6 +1050,12 @@ class TelegramMonitor:
             return
         if self.mobile_tunnel and self.mobile_tunnel.poll() is None:
             return
+        self.mobile_url = (
+            self.mobile_worker_url
+            if self.mobile_worker_url and self.mobile_worker_publish_token
+            else ""
+        )
+        self.mobile_bridge_status = "API local activa · esperando enlace temporal de Cloudflare…"
         try:
             creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self.mobile_tunnel = subprocess.Popen(
@@ -846,30 +1063,123 @@ class TelegramMonitor:
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 encoding="utf-8", errors="replace", creationflags=creation_flags,
             )
-            threading.Thread(target=self._read_mobile_tunnel_output, daemon=True).start()
-            self.mobile_bridge_status = "API local activa · esperando enlace HTTPS de Cloudflare…"
+            threading.Thread(
+                target=self._read_mobile_tunnel_output,
+                args=(self.mobile_tunnel,),
+                daemon=True,
+            ).start()
         except OSError as exc:
             self.mobile_bridge_status = f"No se pudo iniciar Cloudflare Tunnel: {exc}"
 
-    def _read_mobile_tunnel_output(self) -> None:
-        process = self.mobile_tunnel
+    def _read_mobile_tunnel_output(self, process) -> None:
         if process is None or process.stdout is None:
             return
         for line in process.stdout:
+            if process is not self.mobile_tunnel:
+                return
             match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line, re.I)
             if match:
-                self.mobile_url = match.group(0)
-                self.mobile_bridge_status = "APK conectada al túnel HTTPS · enlace temporal de esta sesión."
-                self.events.put(("mobile_access_update", None))
-        if process.poll() is not None:
-            self.mobile_bridge_status = "El túnel de Cloudflare se desconectó. Reinicia OroTelegramV2 para reconectarlo."
-            self.events.put(("mobile_access_update", None))
+                self.mobile_tunnel_url = match.group(0)
+                if self.mobile_worker_url and self.mobile_worker_publish_token:
+                    self.mobile_url = self.mobile_worker_url
+                    self.mobile_bridge_status = "Enviando el enlace nuevo a la conexión automática…"
+                    threading.Thread(
+                        target=self._publish_mobile_tunnel_url,
+                        args=(self.mobile_tunnel_url,),
+                        daemon=True,
+                    ).start()
+                else:
+                    self.mobile_url = self.mobile_tunnel_url
+                    self.mobile_bridge_status = (
+                        "Enlace temporal listo · configura este enlace en OroTradeWidget."
+                    )
+        if process is self.mobile_tunnel and process.poll() is not None:
+            self.mobile_bridge_status = "El túnel de Cloudflare se desconectó. Reinicia OroTelegramV2."
+
+    def _publish_mobile_tunnel_url(self, tunnel_url: str) -> None:
+        worker_url = self.mobile_worker_url
+        publish_token = self.mobile_worker_publish_token
+        if not worker_url or not publish_token:
+            return
+        request = Request(
+            f"{worker_url}/api/register",
+            data=json.dumps({"url": tunnel_url}).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {publish_token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "OroTelegramV2/1.0",
+            },
+            method="POST",
+        )
+        last_error = "sin respuesta"
+        for attempt, delay in enumerate((0, 2, 5)):
+            if (
+                self.mobile_tunnel_url != tunnel_url
+                or self.mobile_worker_url != worker_url
+            ):
+                return
+            if delay:
+                threading.Event().wait(delay)
+            try:
+                with urlopen(request, timeout=10) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+                    if response.status != 200:
+                        raise ValueError(f"Worker respondió HTTP {response.status}.")
+                    if not isinstance(result, dict) or not result.get("ok"):
+                        raise ValueError("Worker rechazó el registro del enlace.")
+                if (
+                    self.mobile_tunnel_url == tunnel_url
+                    and self.mobile_worker_url == worker_url
+                ):
+                    self.mobile_bridge_status = (
+                        "Conexión automática lista · OroTradeWidget usa la dirección estable."
+                    )
+                return
+            except (OSError, URLError, ValueError) as exc:
+                code = getattr(exc, "code", None)
+                last_error = f"HTTP {code}" if code else str(getattr(exc, "reason", exc))
+                if isinstance(exc, ValueError) or (code and 400 <= code < 500) or attempt == 2:
+                    break
+        if (
+            self.mobile_tunnel_url == tunnel_url
+            and self.mobile_worker_url == worker_url
+        ):
+            self.mobile_bridge_status = (
+                f"No se pudo actualizar el enlace en el Worker ({last_error}). "
+                "Revisa su URL, KV y secretos."
+            )
+
+    def _refresh_mobile_worker_registration(self) -> None:
+        if not self.root.winfo_exists():
+            return
+        if (
+            self.mobile_worker_url
+            and self.mobile_worker_publish_token
+            and self.mobile_tunnel_url
+            and self.mobile_tunnel
+            and self.mobile_tunnel.poll() is None
+        ):
+            threading.Thread(
+                target=self._publish_mobile_tunnel_url,
+                args=(self.mobile_tunnel_url,),
+                daemon=True,
+            ).start()
+        self.root.after(
+            MOBILE_WORKER_REFRESH_MS,
+            self._refresh_mobile_worker_registration,
+        )
 
     def _refresh_mobile_widget_status(self) -> None:
         if not self.root.winfo_exists():
             return
         if hasattr(self, "mobile_status_label"):
-            color = "#57d99a" if self.mobile_url else "#e0a34a"
+            active = bool(self.mobile_tunnel and self.mobile_tunnel.poll() is None)
+            status = self.mobile_bridge_status.lower()
+            connected = active and bool(self.mobile_url) and (
+                "conexión automática lista" in status or "enlace temporal listo" in status
+            )
+            color = "#57d99a" if connected else "#e0a34a"
             self.mobile_status_label.configure(text=self.mobile_bridge_status, fg=color)
             self._set_readonly_entry(self.mobile_url_entry, self.mobile_url or "Esperando enlace HTTPS…")
             self._set_readonly_entry(self.mobile_token_entry, self.mobile_token)
@@ -901,44 +1211,44 @@ class TelegramMonitor:
     def _build_ui(self) -> None:
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure("TCombobox", fieldbackground="#202a34", background="#202a34", foreground="#e8edf2")
+        style.configure("TCombobox", fieldbackground="#141f1c", background="#141f1c", foreground="#edf4ef")
         style.configure(
             "Treeview",
-            background="#18212a",
-            fieldbackground="#18212a",
-            foreground="#e8edf2",
+            background="#101817",
+            fieldbackground="#101817",
+            foreground="#edf4ef",
             rowheight=26,
         )
         style.configure(
             "Treeview.Heading",
-            background="#202a34",
-            foreground="#d1dbe5",
+            background="#141f1c",
+            foreground="#c7d4cd",
             font=("Segoe UI", 9, "bold"),
         )
         style.map(
             "Treeview",
-            background=[("selected", "#197a55")],
+            background=[("selected", "#16382b")],
             foreground=[("selected", "white")],
         )
 
-        header = tk.Frame(self.root, bg="#10151b")
+        header = tk.Frame(self.root, bg="#080d0c")
         header.pack(fill="x", padx=18, pady=(10, 5))
         tk.Label(
-            header, text="O", bg="#197a55", fg="white",
+            header, text="O", bg="#16382b", fg="#50dea0",
             font=("Segoe UI", 13, "bold"), width=2, pady=2,
         ).pack(side="left", padx=(0, 10))
-        brand = tk.Frame(header, bg="#10151b")
+        brand = tk.Frame(header, bg="#080d0c")
         brand.pack(side="left")
         tk.Label(
-            brand, text="OroTelegram", bg="#10151b", fg="#e8edf2",
+            brand, text="OroTelegram", bg="#080d0c", fg="#edf4ef",
             font=("Segoe UI", 15, "bold"),
         ).pack(anchor="w")
         tk.Label(
             brand, text="LECTOR DE SEÑALES · CONTROL DE OPERACIONES",
-            bg="#10151b", fg="#9aa6b2", font=("Segoe UI", 7, "bold"),
+            bg="#080d0c", fg="#9aada4", font=("Segoe UI", 7, "bold"),
         ).pack(anchor="w")
         tk.Label(
-            header, text="SOLO MT5 DEMO", bg="#19382f", fg="#57d99a",
+            header, text="SOLO MT5 DEMO", bg="#16382b", fg="#50dea0",
             font=("Segoe UI", 8, "bold"), padx=9, pady=5,
         ).pack(side="right")
         self.theme_button = tk.Button(
@@ -948,22 +1258,53 @@ class TelegramMonitor:
             font=("Segoe UI", 8, "bold"), cursor="hand2",
         )
         self.theme_button.pack(side="right", padx=(0, 8))
-        warning = tk.Frame(
-            self.root, bg="#2c2518", highlightthickness=1,
-            highlightbackground="#514126",
+
+        style.configure(
+            "Oro.TNotebook", background="#080d0c", borderwidth=0,
+            tabmargins=(0, 6, 0, 0),
         )
-        warning.pack(fill="x", padx=18, pady=(0, 6))
+        style.configure(
+            "Oro.TNotebook.Tab", background="#141f1c", foreground="#9aada4",
+            padding=(18, 9), font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Oro.TNotebook.Tab",
+            background=[("selected", "#16382b"), ("active", "#1a2923")],
+            foreground=[("selected", "#50dea0"), ("active", "#edf4ef")],
+        )
+        self.workspace = ttk.Notebook(self.root, style="Oro.TNotebook")
+        self.workspace.pack(fill="both", expand=True, padx=18, pady=(0, 8))
+        self.summary_page = tk.Frame(self.workspace, bg="#080d0c")
+        self.orders_page = tk.Frame(self.workspace, bg="#080d0c")
+        self.telegram_page = tk.Frame(self.workspace, bg="#080d0c")
+        self.activity_page = tk.Frame(self.workspace, bg="#080d0c")
+        self.settings_page = tk.Frame(self.workspace, bg="#080d0c")
+        for page, title in (
+            (self.summary_page, "RESUMEN"),
+            (self.orders_page, "ÓRDENES"),
+            (self.telegram_page, "TELEGRAM"),
+            (self.activity_page, "ACTIVIDAD"),
+            (self.settings_page, "AJUSTES"),
+        ):
+            self.workspace.add(page, text=title)
+
+        warning = tk.Frame(
+            self.telegram_page, bg="#322c1b", highlightthickness=1,
+            highlightbackground="#4b4128",
+        )
+        warning.pack(fill="x", padx=18, pady=(12, 6))
         tk.Label(
             warning,
             text="Las señales se ejecutan sin comparar el precio actual con sus niveles. MT5 aún puede rechazar SL/TP inválidos.",
-            bg="#2c2518", fg="#e0a34a", font=("Segoe UI", 8),
+            bg="#322c1b", fg="#e5bf69", font=("Segoe UI", 8),
             anchor="w", padx=9, pady=4, wraplength=1000, justify="left",
         ).pack(fill="x")
 
         auth = tk.Frame(
-            self.root, bg="#18212a", padx=12, pady=10,
-            highlightthickness=1, highlightbackground="#303943",
+            self.telegram_page, bg="#101817", padx=12, pady=10,
+            highlightthickness=1, highlightbackground="#283a33",
         )
+        self.auth_panel = auth
         auth.pack(fill="x", padx=18, pady=(0, 7))
         self.api_id = self._field(auth, "API ID", 0, width=15)
         self.api_hash = self._field(auth, "API HASH", 1, width=38, show="•")
@@ -1020,34 +1361,31 @@ class TelegramMonitor:
         self.prompt_button.grid_remove()
         self.resend_button.grid_remove()
 
-        self.qr_view = tk.Label(self.root, bg="#10151b")
+        self.qr_view = tk.Label(self.telegram_page, bg="#080d0c")
         self.qr_image_ref = None
         self.qr_view.pack_forget()
 
-        workspace = tk.Frame(self.root, bg="#10151b")
-        self.workspace = workspace
-        workspace.pack(fill="both", expand=True, padx=18, pady=(0, 8))
-        workspace.grid_columnconfigure(0, weight=3, uniform="workspace")
-        workspace.grid_columnconfigure(1, weight=2, uniform="workspace")
-        workspace.grid_rowconfigure(0, weight=0)
-        workspace.grid_rowconfigure(1, weight=1)
+        workspace = tk.Frame(self.telegram_page, bg="#080d0c")
+        workspace.pack(fill="both", expand=True, padx=18, pady=(0, 12))
+        workspace.grid_columnconfigure(0, weight=1)
+        workspace.grid_rowconfigure(0, weight=1)
 
         group = tk.Frame(
-            workspace, bg="#18212a", padx=10, pady=8,
-            highlightthickness=1, highlightbackground="#303943",
+            workspace, bg="#101817", padx=12, pady=10,
+            highlightthickness=1, highlightbackground="#283a33",
         )
-        group.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=(0, 6))
+        group.grid(row=0, column=0, sticky="nsew")
         tk.Label(
             group, text="GRUPOS Y LECTURA",
-            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 9, "bold"),
+            bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
         ).grid(row=0, column=0, columnspan=3, sticky="w")
         tk.Label(
             group, text="Ctrl / Shift para seleccionar varios",
-            bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7),
+            bg="#101817", fg="#9aada4", font=("Segoe UI", 7),
         ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(1, 4))
         self.group_listbox = tk.Listbox(
             group, selectmode=tk.EXTENDED, height=4, exportselection=False,
-            bg="#111820", fg="#e8edf2", selectbackground="#197a55",
+            bg="#080d0c", fg="#edf4ef", selectbackground="#16382b",
             relief="flat", activestyle="none", font=("Segoe UI", 8),
             highlightthickness=1, highlightbackground="#303943",
         )
@@ -1077,31 +1415,31 @@ class TelegramMonitor:
         group.grid_columnconfigure(0, weight=1)
 
         controls_card = tk.Frame(
-            workspace, bg="#18212a", padx=10, pady=8,
-            highlightthickness=1, highlightbackground="#303943",
+            self.settings_page, bg="#101817", padx=14, pady=12,
+            highlightthickness=1, highlightbackground="#283a33",
         )
-        controls_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=(0, 6))
+        controls_card.pack(fill="both", expand=True, padx=18, pady=12)
         tk.Label(
             controls_card, text="OPERACIÓN Y CONTROL REMOTO",
-            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 9, "bold"),
+            bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
         ).pack(anchor="w", pady=(0, 5))
-        controls = tk.Frame(controls_card, bg="#18212a")
+        controls = tk.Frame(controls_card, bg="#101817")
         controls.pack(fill="x")
         tk.Label(
-            controls, text="DEMO", bg="#19382f", fg="#57d99a",
+            controls, text="DEMO", bg="#16382b", fg="#50dea0",
             font=("Segoe UI", 7, "bold"), padx=6, pady=3,
         ).pack(side="left", padx=(0, 7))
         tk.Label(controls, text="PAR", bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7, "bold")).pack(side="left", padx=(0, 3))
         self.trade_symbol_entry = tk.Entry(
             controls, textvariable=self.trade_symbol_var, width=12,
-            bg="#111820", fg="#e8edf2", insertbackground="white",
+            bg="#080d0c", fg="#edf4ef", insertbackground="white",
             relief="flat", justify="center", font=("Segoe UI", 8),
         )
         self.trade_symbol_entry.pack(side="left", ipady=3)
         tk.Label(controls, text="LOTE", bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7, "bold")).pack(side="left", padx=(7, 3))
         self.trade_volume_entry = tk.Entry(
             controls, textvariable=self.trade_volume_var, width=5,
-            bg="#111820", fg="#e8edf2", insertbackground="white",
+            bg="#080d0c", fg="#edf4ef", insertbackground="white",
             relief="flat", justify="center", font=("Segoe UI", 8),
         )
         self.trade_volume_entry.pack(side="left", ipady=3)
@@ -1115,11 +1453,11 @@ class TelegramMonitor:
         self.trade_status = tk.Label(
             controls_card,
             text=self.trade_executor.active_summary() if self.trade_executor else "MT5 no disponible",
-            bg="#18212a", fg="#e0a34a", anchor="w",
+            bg="#101817", fg="#e5bf69", anchor="w",
             font=("Segoe UI", 8), wraplength=430, justify="left",
         )
         self.trade_status.pack(fill="x", pady=(4, 5))
-        cruise_controls = tk.Frame(controls_card, bg="#18212a")
+        cruise_controls = tk.Frame(controls_card, bg="#101817")
         cruise_controls.pack(fill="x", pady=(0, 4))
         self.visionarios_cruise_toggle = tk.Checkbutton(
             cruise_controls, text=self._visionarios_cruise_label(
@@ -1127,23 +1465,23 @@ class TelegramMonitor:
             ),
             variable=self.visionarios_cruise_var,
             command=self._toggle_visionarios_cruise,
-            bg="#18212a", fg="#d1dbe5", activebackground="#18212a",
-            activeforeground="white", selectcolor="#111820",
+            bg="#101817", fg="#c7d4cd", activebackground="#101817",
+            activeforeground="#edf4ef", selectcolor="#080d0c",
             font=("Segoe UI", 7, "bold"), cursor="hand2", relief="flat",
             state="normal" if self.visionarios_manager else "disabled",
         )
         self.visionarios_cruise_toggle.pack(side="left", anchor="w")
-        entry_pips_controls = tk.Frame(controls_card, bg="#18212a")
+        entry_pips_controls = tk.Frame(controls_card, bg="#101817")
         entry_pips_controls.pack(fill="x", pady=(1, 5))
         tk.Label(
             entry_pips_controls, text="MÁX. PIPS ENTRADA INMEDIATA",
-            bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7, "bold"),
+            bg="#101817", fg="#9aada4", font=("Segoe UI", 7, "bold"),
         ).pack(side="left", padx=(2, 6))
         self.max_immediate_entry_pips_spinbox = tk.Spinbox(
             entry_pips_controls, from_=0, to=15, increment=0.1,
             textvariable=self.max_immediate_entry_pips_var,
             format="%.1f", width=5, justify="center",
-            bg="#111820", fg="#e8edf2", insertbackground="white",
+            bg="#080d0c", fg="#edf4ef", insertbackground="white",
             buttonbackground="#344454", relief="flat",
             font=("Segoe UI", 8),
             state="normal" if self.visionarios_manager else "disabled",
@@ -1158,7 +1496,32 @@ class TelegramMonitor:
             state="normal" if self.visionarios_manager else "disabled",
         )
         self.max_immediate_entry_pips_button.pack(side="left", padx=(5, 0))
-        mode_controls = tk.Frame(controls_card, bg="#18212a")
+        pending_expiration_controls = tk.Frame(controls_card, bg="#101817")
+        pending_expiration_controls.pack(fill="x", pady=(1, 5))
+        tk.Label(
+            pending_expiration_controls, text="MÁX. PIPS CADUCIDAD PENDIENTE",
+            bg="#101817", fg="#9aada4", font=("Segoe UI", 7, "bold"),
+        ).pack(side="left", padx=(2, 6))
+        self.pending_expiration_pips_spinbox = tk.Spinbox(
+            pending_expiration_controls, from_=0, to=1000, increment=0.1,
+            textvariable=self.pending_expiration_pips_var,
+            format="%.1f", width=6, justify="center",
+            bg="#080d0c", fg="#edf4ef", insertbackground="white",
+            buttonbackground="#344454", relief="flat",
+            font=("Segoe UI", 8),
+            state="normal" if self.visionarios_manager else "disabled",
+        )
+        self.pending_expiration_pips_spinbox.pack(side="left", ipady=2)
+        self.pending_expiration_pips_button = tk.Button(
+            pending_expiration_controls, text="APLICAR",
+            command=self._save_pending_expiration_pips,
+            bg="#344454", activebackground="#405363", fg="white",
+            activeforeground="white", relief="flat", padx=8, pady=3,
+            font=("Segoe UI", 7, "bold"), cursor="hand2",
+            state="normal" if self.visionarios_manager else "disabled",
+        )
+        self.pending_expiration_pips_button.pack(side="left", padx=(5, 0))
+        mode_controls = tk.Frame(controls_card, bg="#101817")
         mode_controls.pack(fill="x", pady=(0, 5))
         self.scheduled_signals_button = tk.Button(
             mode_controls, text="ENTRADAS PENDIENTES MT5",
@@ -1172,16 +1535,16 @@ class TelegramMonitor:
         self.screen_capture_toggle = tk.Checkbutton(
             mode_controls, text="CAPTURAR ESCRITORIO AL LLEGAR MENSAJES",
             variable=self.screen_capture_var, command=self._toggle_screen_capture,
-            bg="#18212a", fg="#d1dbe5", activebackground="#18212a",
-            activeforeground="white", selectcolor="#111820",
+            bg="#101817", fg="#c7d4cd", activebackground="#101817",
+            activeforeground="#edf4ef", selectcolor="#080d0c",
             font=("Segoe UI", 7), cursor="hand2", relief="flat",
         )
         self.screen_capture_toggle.pack(side="left", padx=(10, 2))
-        tk.Frame(controls_card, bg="#303943", height=1).pack(fill="x", pady=(0, 5))
-        remote_controls = tk.Frame(controls_card, bg="#18212a")
+        tk.Frame(controls_card, bg="#283a33", height=1).pack(fill="x", pady=(0, 5))
+        remote_controls = tk.Frame(controls_card, bg="#101817")
         remote_controls.pack(fill="x")
         self.control_token_entry = tk.Entry(
-            remote_controls, width=19, show="•", bg="#111820", fg="#e8edf2",
+            remote_controls, width=19, show="•", bg="#080d0c", fg="#edf4ef",
             insertbackground="white", relief="flat", font=("Segoe UI", 8),
         )
         self.control_token_entry.pack(side="left", padx=(0, 5), ipady=3)
@@ -1202,12 +1565,12 @@ class TelegramMonitor:
         tk.Frame(controls_card, bg="#303943", height=1).pack(fill="x", pady=(6, 5))
         tk.Label(
             controls_card, text="CONEXIÓN APK · SOLO LECTURA",
-            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 8, "bold"),
+            bg="#101817", fg="#edf4ef", font=("Segoe UI", 8, "bold"),
         ).pack(anchor="w")
-        mobile_url_row = tk.Frame(controls_card, bg="#18212a")
+        mobile_url_row = tk.Frame(controls_card, bg="#101817")
         mobile_url_row.pack(fill="x", pady=(3, 2))
         self.mobile_url_entry = tk.Entry(
-            mobile_url_row, bg="#111820", fg="#e8edf2", relief="flat",
+            mobile_url_row, bg="#080d0c", fg="#edf4ef", relief="flat",
             font=("Segoe UI", 7), state="readonly",
         )
         self.mobile_url_entry.pack(side="left", fill="x", expand=True, ipady=3)
@@ -1216,10 +1579,10 @@ class TelegramMonitor:
             bg="#344454", activebackground="#405363", fg="white", relief="flat",
             padx=6, font=("Segoe UI", 7, "bold"), cursor="hand2",
         ).pack(side="left", padx=(5, 0))
-        mobile_token_row = tk.Frame(controls_card, bg="#18212a")
+        mobile_token_row = tk.Frame(controls_card, bg="#101817")
         mobile_token_row.pack(fill="x", pady=(0, 2))
         self.mobile_token_entry = tk.Entry(
-            mobile_token_row, bg="#111820", fg="#e8edf2", relief="flat",
+            mobile_token_row, bg="#080d0c", fg="#edf4ef", relief="flat",
             font=("Segoe UI", 7), show="•", state="readonly",
         )
         self.mobile_token_entry.pack(side="left", fill="x", expand=True, ipady=3)
@@ -1235,35 +1598,45 @@ class TelegramMonitor:
         )
         self.mobile_token_visibility_button.pack(side="left", padx=(4, 0))
         self.mobile_status_label = tk.Label(
-            controls_card, text=self.mobile_bridge_status, bg="#18212a", fg="#9aa6b2",
+            controls_card, text=self.mobile_bridge_status, bg="#101817", fg="#9aada4",
             anchor="w", font=("Segoe UI", 7), wraplength=430, justify="left",
         )
         self.mobile_status_label.pack(fill="x", pady=(2, 0))
+        tk.Button(
+            controls_card, text="CONFIGURAR ENLACE AUTOMÁTICO",
+            command=self._configure_mobile_worker,
+            bg="#344454", activebackground="#405363", fg="white",
+            relief="flat", padx=8, pady=5, font=("Segoe UI", 7, "bold"),
+            cursor="hand2",
+        ).pack(anchor="w", pady=(5, 0))
 
+        self.activity_page.grid_columnconfigure(0, weight=3, uniform="activity")
+        self.activity_page.grid_columnconfigure(1, weight=2, uniform="activity")
+        self.activity_page.grid_rowconfigure(0, weight=1)
         activity = tk.Frame(
-            workspace, bg="#18212a", padx=10, pady=8,
-            highlightthickness=1, highlightbackground="#303943",
+            self.activity_page, bg="#101817", padx=12, pady=10,
+            highlightthickness=1, highlightbackground="#283a33",
         )
         self.activity = activity
-        activity.grid(row=1, column=0, sticky="nsew", padx=(0, 6), pady=(2, 0))
-        activity_header = tk.Frame(activity, bg="#18212a")
+        activity.grid(row=0, column=0, sticky="nsew", padx=(18, 8), pady=12)
+        activity_header = tk.Frame(activity, bg="#101817")
         activity_header.pack(fill="x", pady=(0, 6))
         tk.Label(
             activity_header, text="ACTIVIDAD RECIENTE",
-            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 9, "bold"),
+            bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
         ).pack(side="left")
         self.activity_filter_var = tk.StringVar(value="Todos")
         self.activity_filter = tk.Button(
             activity_header, text="Todos  ▾", command=self._show_activity_filter_menu,
-            bg="#111820", activebackground="#202a34", fg="#d1dbe5",
-            activeforeground="#ffffff", relief="flat", padx=10, pady=5,
+            bg="#080d0c", activebackground="#141f1c", fg="#c7d4cd",
+            activeforeground="#edf4ef", relief="flat", padx=10, pady=5,
             font=("Segoe UI", 8), cursor="hand2",
         )
         self._theme_roles[self.activity_filter] = "button"
         self.activity_filter.pack(side="right")
         self.activity_filter_menu = tk.Menu(
-            self.root, tearoff=0, bg="#18212a", fg="#e8edf2",
-            activebackground="#344454", activeforeground="#ffffff",
+            self.root, tearoff=0, bg="#101817", fg="#edf4ef",
+            activebackground="#16382b", activeforeground="#edf4ef",
             relief="flat", borderwidth=1,
         )
         self.activity_filter_options = (
@@ -1277,26 +1650,26 @@ class TelegramMonitor:
             )
         tk.Label(
             activity, text="Filtra por configuración · el punto indica el estado",
-            bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7),
+            bg="#101817", fg="#9aada4", font=("Segoe UI", 7),
         ).pack(anchor="w", pady=(0, 5))
-        activity_log = tk.Frame(activity, bg="#111820")
+        activity_log = tk.Frame(activity, bg="#080d0c")
         activity_log.pack(fill="both", expand=True, pady=(0, 6))
         activity_style = ttk.Style()
         activity_style.configure(
             "Activity.Treeview",
-            background="#111820", fieldbackground="#111820",
-            foreground="#e8edf2", rowheight=28, font=("Segoe UI", 9),
+            background="#080d0c", fieldbackground="#080d0c",
+            foreground="#edf4ef", rowheight=30, font=("Segoe UI", 9),
         )
         activity_style.map(
             "Activity.Treeview",
-            background=[("selected", "#344454")],
-            foreground=[("selected", "#ffffff")],
+            background=[("selected", "#16382b")],
+            foreground=[("selected", "#edf4ef")],
         )
         self.log = ttk.Treeview(
             activity_log, style="Activity.Treeview", show="tree",
             height=6, selectmode="browse",
         )
-        self.log.column("#0", width=570, stretch=True)
+        self.log.column("#0", width=700, stretch=True)
         self.log.tag_configure("error", foreground="#e8edf2")
         self.log.tag_configure("signal", foreground="#e8edf2")
         self.log.tag_configure("message", foreground="#e8edf2")
@@ -1312,7 +1685,7 @@ class TelegramMonitor:
         self._activity_messages = {}
         self._activity_images = {}
         self._activity_filtered_out = set()
-        sticker_tools = tk.Frame(activity, bg="#18212a")
+        sticker_tools = tk.Frame(activity, bg="#101817")
         sticker_tools.pack(fill="x", pady=(0, 5))
         self.classify_selected_sticker_button = tk.Button(
             sticker_tools, text="CLASIFICAR STICKER",
@@ -1355,16 +1728,16 @@ class TelegramMonitor:
         self.history_button.pack(side="right")
 
         detail_panel = tk.Frame(
-            workspace, bg="#18212a", padx=10, pady=8,
-            highlightthickness=1, highlightbackground="#303943",
+            self.activity_page, bg="#101817", padx=12, pady=10,
+            highlightthickness=1, highlightbackground="#283a33",
         )
-        detail_panel.grid(row=1, column=1, sticky="nsew", padx=(6, 0), pady=(2, 0))
+        detail_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 18), pady=12)
         tk.Label(
             detail_panel, text="REGISTRO DEL MENSAJE",
-            bg="#18212a", fg="#e8edf2", font=("Segoe UI", 9, "bold"),
+            bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
         ).pack(anchor="w", pady=(0, 5))
         self.detail = tk.Text(
-            detail_panel, height=12, bg="#111820", fg="#d1dbe5",
+            detail_panel, height=12, bg="#080d0c", fg="#c7d4cd",
             font=("Segoe UI", 9), relief="flat", wrap="word",
             borderwidth=0, padx=12, pady=10, spacing1=2,
             highlightthickness=1, highlightbackground="#303943",
@@ -1377,6 +1750,368 @@ class TelegramMonitor:
         self.log.bind("<<TreeviewSelect>>", self.show_selected)
         self.log.bind("<Double-1>", self.configure_selected_message)
         self.log.bind("<Button-3>", self._show_activity_context_menu)
+        self._build_dashboard_page()
+        self._build_orders_page()
+        self._select_panel_page(self.summary_page)
+        self.root.after(500, self._refresh_operations_view)
+
+    def _select_panel_page(self, page) -> None:
+        if hasattr(self, "workspace") and self.workspace.winfo_exists():
+            self.workspace.select(page)
+
+    def _build_dashboard_page(self) -> None:
+        page = self.summary_page
+        for column in range(4):
+            page.grid_columnconfigure(column, weight=1, uniform="summary")
+        page.grid_rowconfigure(2, weight=1)
+        tk.Label(
+            page, text="CENTRO DE CONTROL", bg="#080d0c", fg="#9aada4",
+            font=("Segoe UI", 8, "bold"),
+        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=20, pady=(16, 2))
+        tk.Label(
+            page, text="Operaciones y seguimiento", bg="#080d0c", fg="#edf4ef",
+            font=("Segoe UI", 20, "bold"),
+        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=20, pady=(0, 12))
+
+        cards = (
+            ("ÓRDENES ACTIVAS", "Posiciones abiertas", "00", "#edf4ef", "summary_active_value"),
+            ("PROGRAMADAS", "Pendientes en MT5", "00", "#e5bf69", "summary_pending_value"),
+            ("P/L ABIERTO", "Cuenta MT5 · moneda local", "$0.00", "#50dea0", "summary_profit_value"),
+            ("ESTADO MT5", "Terminal y puente", "COMPROBANDO", "#9aada4", "summary_connection_value"),
+        )
+        for column, (heading, detail, initial, color, attribute) in enumerate(cards):
+            card = tk.Frame(
+                page, bg="#101817", padx=16, pady=12,
+                highlightthickness=1, highlightbackground="#283a33",
+            )
+            card.grid(
+                row=2, column=column, sticky="nsew",
+                padx=(18 if column == 0 else 6, 6 if column < 3 else 18),
+                pady=(0, 14),
+            )
+            tk.Label(
+                card, text=heading, bg="#101817", fg="#9aada4",
+                font=("Segoe UI", 8, "bold"),
+            ).pack(anchor="w")
+            value = tk.Label(
+                card, text=initial, bg="#101817", fg=color,
+                font=("Segoe UI", 22 if column < 3 else 16, "bold"),
+            )
+            setattr(self, attribute, value)
+            value.pack(anchor="w", pady=(5, 0))
+            tk.Label(
+                card, text=detail, bg="#101817", fg="#9aada4",
+                font=("Segoe UI", 8),
+            ).pack(anchor="w", pady=(1, 0))
+
+        focus = tk.Frame(
+            page, bg="#101817", padx=20, pady=18,
+            highlightthickness=1, highlightbackground="#283a33",
+        )
+        focus.grid(row=3, column=0, columnspan=3, sticky="nsew", padx=(18, 8), pady=(0, 14))
+        tk.Label(
+            focus, text="SEGUIMIENTO EN VIVO", bg="#101817", fg="#9aada4",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w")
+        self.summary_trade_title = tk.Label(
+            focus, text="Sin operaciones activas ni programadas",
+            bg="#101817", fg="#edf4ef", font=("Segoe UI", 18, "bold"),
+        )
+        self.summary_trade_title.pack(anchor="w", pady=(9, 5))
+        self.summary_trade_detail = tk.Label(
+            focus, text="Conecta MT5 para ver el estado de tus órdenes.",
+            bg="#101817", fg="#9aada4", font=("Segoe UI", 11),
+        )
+        self.summary_trade_detail.pack(anchor="w")
+        self.summary_status = tk.Label(
+            focus, text="Los datos de ejemplo no sustituyen el estado de MT5.",
+            bg="#101817", fg="#74877e", font=("Segoe UI", 9),
+        )
+        self.summary_status.pack(anchor="w", pady=(22, 0))
+
+        shortcuts = tk.Frame(
+            page, bg="#101817", padx=18, pady=18,
+            highlightthickness=1, highlightbackground="#283a33",
+        )
+        shortcuts.grid(row=3, column=3, sticky="nsew", padx=(8, 18), pady=(0, 14))
+        tk.Label(
+            shortcuts, text="ACCESO RÁPIDO", bg="#101817", fg="#edf4ef",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w", pady=(0, 12))
+        for title, target in (
+            ("VER ÓRDENES", self.orders_page),
+            ("TELEGRAM Y GRUPOS", self.telegram_page),
+            ("AJUSTES DE OPERACIÓN", self.settings_page),
+            ("ACTIVIDAD RECIENTE", self.activity_page),
+        ):
+            tk.Button(
+                shortcuts, text=title,
+                command=lambda selected=target: self._select_panel_page(selected),
+                bg="#141f1c", activebackground="#16382b", fg="#edf4ef",
+                activeforeground="#50dea0", relief="flat", anchor="w",
+                padx=12, pady=10, font=("Segoe UI", 9, "bold"), cursor="hand2",
+            ).pack(fill="x", pady=4)
+
+    def _build_orders_page(self) -> None:
+        page = self.orders_page
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(3, weight=1)
+        tk.Label(
+            page, text="ÓRDENES MT5", bg="#080d0c", fg="#9aada4",
+            font=("Segoe UI", 8, "bold"),
+        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 2))
+        tk.Label(
+            page, text="Activas y programadas", bg="#080d0c", fg="#edf4ef",
+            font=("Segoe UI", 20, "bold"),
+        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 12))
+
+        toolbar = tk.Frame(page, bg="#080d0c")
+        toolbar.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        self.order_filter_var = tk.StringVar(value="Todas")
+        self.order_filter_buttons = {}
+        for name in ("Todas", "Activas", "Programadas"):
+            button = tk.Button(
+                toolbar, text=name.upper(),
+                command=lambda selected=name: self._set_order_filter(selected),
+                bg="#16382b" if name == "Todas" else "#141f1c",
+                activebackground="#16382b",
+                fg="#50dea0" if name == "Todas" else "#9aada4",
+                activeforeground="#50dea0", relief="flat", padx=14, pady=7,
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            )
+            button.pack(side="left", padx=(0, 6))
+            self.order_filter_buttons[name] = button
+        tk.Button(
+            toolbar, text="ACTUALIZAR", command=self._refresh_operations_now,
+            bg="#141f1c", activebackground="#16382b", fg="#edf4ef",
+            activeforeground="#50dea0", relief="flat", padx=14, pady=7,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        ).pack(side="right")
+
+        table_card = tk.Frame(
+            page, bg="#101817", padx=12, pady=10,
+            highlightthickness=1, highlightbackground="#283a33",
+        )
+        table_card.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 12))
+        table_card.grid_columnconfigure(0, weight=1)
+        table_card.grid_rowconfigure(0, weight=1)
+        columns = ("symbol", "side", "volume", "entry", "market", "phase", "result", "state")
+        self.orders_tree = ttk.Treeview(
+            table_card, columns=columns, show="headings", selectmode="browse",
+            style="Orders.Treeview",
+        )
+        for key, title, width in (
+            ("symbol", "PAR", 135), ("side", "LADO", 85), ("volume", "LOTE", 85),
+            ("entry", "ENTRADA", 120), ("market", "MERCADO", 120),
+            ("phase", "FASE", 125), ("result", "P/L · PIPS", 170),
+            ("state", "ESTADO", 130),
+        ):
+            self.orders_tree.heading(key, text=title)
+            self.orders_tree.column(key, width=width, minwidth=70, anchor="center")
+        self.orders_tree.tag_configure("open", foreground="#50dea0")
+        self.orders_tree.tag_configure("pending", foreground="#e5bf69")
+        self.orders_tree.tag_configure("waiting", foreground="#9aada4")
+        vertical = ttk.Scrollbar(table_card, orient="vertical", command=self.orders_tree.yview)
+        horizontal = ttk.Scrollbar(table_card, orient="horizontal", command=self.orders_tree.xview)
+        self.orders_tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        self.orders_tree.grid(row=0, column=0, sticky="nsew")
+        vertical.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        self.orders_tree.bind("<<TreeviewSelect>>", self._on_order_selection)
+
+        footer = tk.Frame(table_card, bg="#101817")
+        footer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.scheduled_signals_status = tk.Label(
+            footer, text="Cargando estado de MT5…", bg="#101817", fg="#9aada4",
+            anchor="w", font=("Segoe UI", 9),
+        )
+        self.scheduled_signals_status.pack(side="left", fill="x", expand=True)
+        self.cancel_selected_order_button = tk.Button(
+            footer, text="CANCELAR PENDIENTE",
+            command=self._cancel_selected_scheduled_signal, state="disabled",
+            bg="#322c1b", activebackground="#4b4128", fg="#e5bf69",
+            activeforeground="#edf4ef", relief="flat", padx=12, pady=6,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        )
+        self.cancel_selected_order_button.pack(side="right", padx=(6, 0))
+        tk.Button(
+            footer, text="CANCELAR TODAS",
+            command=self._cancel_all_scheduled_signals,
+            bg="#702f39", activebackground="#873d48", fg="#edf4ef",
+            activeforeground="#ffffff", relief="flat", padx=12, pady=6,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        ).pack(side="right")
+        self._order_session_by_iid = {}
+        self._order_state_by_iid = {}
+        self.scheduled_signals_window = page
+
+    def _select_order_filter(self, selected: str) -> None:
+        self.order_filter_var.set(selected)
+        for name, button in self.order_filter_buttons.items():
+            active = name == selected
+            button.configure(
+                bg="#16382b" if active else "#141f1c",
+                fg="#50dea0" if active else "#9aada4",
+            )
+        self._refresh_operations_now()
+
+    def _set_order_filter(self, selected: str) -> None:
+        self._select_order_filter(selected)
+
+    def _on_order_selection(self, _event=None) -> None:
+        selection = self.orders_tree.selection() if hasattr(self, "orders_tree") else ()
+        selected = selection[0] if selection else None
+        can_cancel = bool(
+            selected and self._order_state_by_iid.get(selected) == "pending"
+            and self._order_session_by_iid.get(selected)
+        )
+        self.cancel_selected_order_button.configure(
+            state="normal" if can_cancel else "disabled",
+        )
+
+    def _refresh_operations_now(self) -> None:
+        pending = getattr(self, "_operations_refresh_after", None)
+        if pending:
+            try:
+                self.root.after_cancel(pending)
+            except tk.TclError:
+                pass
+        self._operations_refresh_after = None
+        self._refresh_operations_view()
+
+    def _refresh_operations_view(self) -> None:
+        self._operations_refresh_after = None
+        if not self.root.winfo_exists() or not hasattr(self, "orders_tree"):
+            return
+        try:
+            snapshots = self.visionarios_manager.live_status() if self.visionarios_manager else []
+        except Exception as exc:
+            message = f"No se pudo leer el estado de MT5: {exc}"
+            self.scheduled_signals_status.configure(text=message, fg="#f07886")
+            self.summary_connection_value.configure(text="ERROR MT5", fg="#f07886")
+            self.summary_status.configure(text=message, fg="#f07886")
+            self._operations_refresh_after = self.root.after(2000, self._refresh_operations_view)
+            return
+
+        rows = []
+        active_count = 0
+        pending_count = 0
+        total_profit = 0.0
+        for snapshot in snapshots:
+            for index, leg in enumerate(snapshot.get("legs") or []):
+                state = str(leg.get("state") or "waiting")
+                if state not in {"open", "pending", "waiting"}:
+                    continue
+                if state == "open":
+                    active_count += 1
+                    profit = leg.get("profit")
+                    if profit is not None:
+                        total_profit += float(profit)
+                else:
+                    pending_count += 1
+                phase = (
+                    "CRUCERO" if leg.get("cruise")
+                    else "BE +3" if leg.get("be_done")
+                    else "REENTRADA" if leg.get("stage") == "reentry"
+                    else "SL / BE"
+                )
+                digits = max(0, min(8, int(leg.get("digits") or snapshot.get("digits") or 2)))
+                entry = leg.get("entry")
+                market = leg.get("market_price", snapshot.get("market_price"))
+                price_text = lambda value: "—" if value is None else f"{float(value):.{digits}f}"
+                result = (
+                    f"{float(leg['profit']):+.2f} {snapshot.get('currency') or 'USD'}"
+                    if state == "open" and leg.get("profit") is not None
+                    else f"{float(leg.get('pips') or leg.get('distance_pips') or 0):+.1f} pips"
+                )
+                iid = f"{snapshot.get('session_key', '')}:{leg.get('ticket', index)}:{index}"
+                rows.append({
+                    "iid": iid,
+                    "session_key": str(snapshot.get("session_key") or ""),
+                    "state": state,
+                    "values": (
+                        str(snapshot.get("symbol") or "—"),
+                        str(snapshot.get("side") or "—"),
+                        f"{float(leg.get('volume') or 0):g}",
+                        price_text(entry),
+                        price_text(market),
+                        phase,
+                        result,
+                        {"open": "ABIERTA", "pending": "PROGRAMADA", "waiting": "EN ESPERA"}[state],
+                    ),
+                })
+
+        tree = self.orders_tree
+        selected = tree.selection()
+        for item in tree.get_children():
+            tree.delete(item)
+        self._order_session_by_iid.clear()
+        self._order_state_by_iid.clear()
+        filter_value = self.order_filter_var.get()
+        for row in rows:
+            if filter_value == "Activas" and row["state"] != "open":
+                continue
+            if filter_value == "Programadas" and row["state"] == "open":
+                continue
+            tree.insert("", "end", iid=row["iid"], values=row["values"], tags=(row["state"],))
+            self._order_session_by_iid[row["iid"]] = row["session_key"]
+            self._order_state_by_iid[row["iid"]] = row["state"]
+        for iid in selected:
+            if tree.exists(iid):
+                tree.selection_set(iid)
+        self._on_order_selection()
+
+        self.summary_active_value.configure(text=f"{active_count:02d}")
+        self.summary_pending_value.configure(text=f"{pending_count:02d}")
+        currency = next((str(item.get("currency") or "USD") for item in snapshots), "USD")
+        self.summary_profit_value.configure(text=f"{total_profit:+.2f} {currency}")
+        mt5_error = ""
+        try:
+            terminal = mt5.terminal_info() if mt5 is not None else None
+            account = mt5.account_info() if mt5 is not None else None
+        except Exception as exc:
+            terminal = account = None
+            mt5_error = f" · Error MT5: {exc}"
+        connected = bool(terminal and account and getattr(terminal, "connected", True))
+        self.summary_connection_value.configure(
+            text="CONECTADO" if connected else "DESCONECTADO",
+            fg="#50dea0" if connected else "#e5bf69",
+        )
+        if rows:
+            lead = rows[0]
+            self.summary_trade_title.configure(
+                text=f"{lead['values'][0]} · {lead['values'][1]} · {lead['values'][7]}",
+            )
+            self.summary_trade_detail.configure(
+                text=f"Entrada {lead['values'][3]}  ·  Mercado {lead['values'][4]}  ·  "
+                     f"{lead['values'][5]}  ·  {lead['values'][6]}",
+            )
+        else:
+            self.summary_trade_title.configure(text="Sin operaciones activas ni programadas")
+            self.summary_trade_detail.configure(
+                text="Las nuevas operaciones y órdenes pendientes aparecerán aquí.",
+            )
+        connection_text = (
+            "MT5 conectado" if connected else "MT5 desconectado"
+        ) + (" · Telegram leyendo" if self.listener_active else " · Telegram detenido") + mt5_error
+        self.summary_status.configure(
+            text=connection_text,
+            fg="#f07886" if mt5_error else "#9aada4",
+        )
+        if not self.visionarios_manager:
+            self.scheduled_signals_status.configure(
+                text="Gestor de operaciones no disponible.", fg="#e5bf69",
+            )
+        elif not rows:
+            self.scheduled_signals_status.configure(
+                text="No hay órdenes activas ni programadas en MT5.", fg="#9aada4",
+            )
+        else:
+            self.scheduled_signals_status.configure(
+                text=f"{active_count} activa(s) · {pending_count} programada(s) o en espera.",
+                fg="#9aada4",
+            )
+        self._operations_refresh_after = self.root.after(2000, self._refresh_operations_view)
 
     def _activity_status_color(self, status: str) -> tuple[str, str]:
         colors = self._theme_colors()
@@ -1547,6 +2282,31 @@ class TelegramMonitor:
             "Se aplicará a las próximas decisiones de entrada.",
         ))
 
+    def _save_pending_expiration_pips(self) -> None:
+        if not self.visionarios_manager:
+            return
+        try:
+            value = self.visionarios_manager.set_pending_expiration_pips(
+                self.pending_expiration_pips_var.get(),
+            )
+        except ValueError as exc:
+            value = self.visionarios_manager.pending_expiration_pips
+            self.pending_expiration_pips_var.set(f"{value:.1f}")
+            self.events.put(("trade_status", str(exc)))
+            return
+        except OSError as exc:
+            value = self.visionarios_manager.pending_expiration_pips
+            self.pending_expiration_pips_var.set(f"{value:.1f}")
+            self.events.put((
+                "trade_status", f"No pude guardar el vencimiento de pendientes: {exc}",
+            ))
+            return
+        self.pending_expiration_pips_var.set(f"{value:.1f}")
+        self.events.put((
+            "trade_status",
+            f"Vencimiento de entradas pendientes actualizado a {value:.1f} pips.",
+        ))
+
     @staticmethod
     def _capture_desktop(chat_id: int, message_id: int, is_edit: bool = False) -> str:
         if ImageGrab is None:
@@ -1584,13 +2344,13 @@ class TelegramMonitor:
                 "tree_heading": "#E9EEF2",
             }
         return {
-            "window": "#000000", "panel": "#000000", "field": "#080808",
-            "control": "#111111", "border": "#292929", "text": "#F4F4F5",
-            "muted": "#B3B3B3", "selected": "#203247", "green": "#197A55",
-            "green_text": "#57D99A", "red": "#8D3540", "red_text": "#FF7777",
-            "amber": "#241D0E", "amber_text": "#F0B64C", "blue_text": "#67B8FF",
-            "input_text": "#F4F4F5", "selection_text": "#FFFFFF",
-            "tree_heading": "#181818",
+            "window": "#080D0C", "panel": "#101817", "field": "#080D0C",
+            "control": "#141F1C", "border": "#283A33", "text": "#EDF4EF",
+            "muted": "#9AADA4", "selected": "#16382B", "green": "#16382B",
+            "green_text": "#50DEA0", "red": "#702F39", "red_text": "#F07886",
+            "amber": "#322C1B", "amber_text": "#E5BF69", "blue_text": "#88B8FF",
+            "input_text": "#EDF4EF", "selection_text": "#EDF4EF",
+            "tree_heading": "#141F1C",
         }
 
     def _infer_theme_role(self, widget) -> str:
@@ -1607,6 +2367,8 @@ class TelegramMonitor:
             "#514126": "border", "#2c2518": "warning", "#19382f": "green",
             "#197a55": "green", "#238f65": "green", "#8d3540": "red",
             "#344454": "button", "#405363": "button",
+            "#080d0c": "window", "#101817": "panel", "#141f1c": "button",
+            "#283a33": "border", "#16382b": "green", "#322c1b": "warning",
         }
         if widget_class in {"Entry", "Text", "Listbox"}:
             return "field"
@@ -1699,11 +2461,11 @@ class TelegramMonitor:
                 background=colors["control"], foreground=colors["text"],
                 arrowcolor=colors["text"],
             )
-            for tree_style in ("Treeview", "Activity.Treeview"):
+            for tree_style in ("Treeview", "Activity.Treeview", "Orders.Treeview"):
                 style.configure(
                     tree_style, background=colors["panel"],
                     fieldbackground=colors["panel"], foreground=colors["text"],
-                    rowheight=28 if tree_style == "Activity.Treeview" else 26,
+                    rowheight=30 if tree_style in {"Activity.Treeview", "Orders.Treeview"} else 26,
                 )
                 style.map(
                     tree_style,
@@ -1713,6 +2475,20 @@ class TelegramMonitor:
             style.configure(
                 "Treeview.Heading", background=colors["tree_heading"],
                 foreground=colors["text"], font=("Segoe UI", 9, "bold"),
+            )
+            style.configure(
+                "Oro.TNotebook", background=colors["window"], borderwidth=0,
+                tabmargins=(0, 6, 0, 0),
+            )
+            style.configure(
+                "Oro.TNotebook.Tab", background=colors["control"],
+                foreground=colors["muted"], padding=(18, 9),
+                font=("Segoe UI", 9, "bold"),
+            )
+            style.map(
+                "Oro.TNotebook.Tab",
+                background=[("selected", colors["green"]), ("active", colors["control"])],
+                foreground=[("selected", colors["green_text"]), ("active", colors["text"])],
             )
             style.configure(
                 "Vertical.TScrollbar", background=colors["control"],
@@ -1974,6 +2750,7 @@ class TelegramMonitor:
                 f"Copia DEMO: {'armada' if self.copy_armed else 'pausada'}\n"
                 f"Modo Crucero: {'activado' if self.visionarios_manager and self.visionarios_manager.cruise_enabled else 'desactivado'}\n"
                 f"Máximo entrada inmediata: {self.visionarios_manager.max_immediate_entry_pips if self.visionarios_manager else 9.0:.1f} pips\n"
+                f"Caducidad de pendientes: {self.visionarios_manager.pending_expiration_pips if self.visionarios_manager else 40.0:.1f} pips\n"
                 f"Símbolo/lote: {self.trade_symbol_var.get()} / {self.trade_volume_var.get()}\n"
                 f"Operación: {operation}"
             )}
@@ -2025,6 +2802,32 @@ class TelegramMonitor:
             return {
                 "ok": True, "max_immediate_entry_pips": maximum,
                 "text": f"Máximo de entrada inmediata actualizado a {maximum:.1f} pips.",
+            }
+        if action == "pending_expiration_pips_state":
+            if not self.visionarios_manager:
+                return {"ok": False, "text": "Gestor de señales no disponible."}
+            expiration = self.visionarios_manager.pending_expiration_pips
+            return {
+                "ok": True, "pending_expiration_pips": expiration,
+                "text": f"Vencimiento de entradas pendientes: {expiration:.1f} pips.",
+            }
+        if action == "set_pending_expiration_pips":
+            if not self.visionarios_manager:
+                return {"ok": False, "text": "Gestor de señales no disponible."}
+            try:
+                expiration = self.visionarios_manager.set_pending_expiration_pips(
+                    data.get("value"),
+                )
+            except ValueError as exc:
+                return {
+                    "ok": False,
+                    "pending_expiration_pips": self.visionarios_manager.pending_expiration_pips,
+                    "text": str(exc),
+                }
+            self.pending_expiration_pips_var.set(f"{expiration:.1f}")
+            return {
+                "ok": True, "pending_expiration_pips": expiration,
+                "text": f"Vencimiento de entradas pendientes actualizado a {expiration:.1f} pips.",
             }
         if action == "trade_details":
             return {"text": self.visionarios_manager.active_summary()
@@ -2341,97 +3144,50 @@ class TelegramMonitor:
         return self.visionarios_manager.pending_rows() if self.visionarios_manager else []
 
     def show_scheduled_signals(self) -> None:
-        if self.trade_executor is None:
+        if self.visionarios_manager is None:
             return
-        existing = getattr(self, "scheduled_signals_window", None)
-        if existing is not None and existing.winfo_exists():
-            existing.lift()
-            self._refresh_scheduled_signals()
-            return
-        window = tk.Toplevel(self.root)
-        self.scheduled_signals_window = window
-        window.title("Señales programadas")
-        window.geometry("900x390")
-        window.minsize(700, 300)
-        window.configure(bg="#10151b")
-        tk.Label(
-            window,
-            text="Órdenes pendientes colocadas en MT5 para Visionarios VIP o Prueba Alertas.",
-            bg="#10151b", fg="#cbd5df", anchor="w", wraplength=850,
-        ).pack(fill="x", padx=12, pady=(12, 8))
-        columns = ("group", "side", "symbol", "entry", "sl", "tp", "created")
-        tree = ttk.Treeview(window, columns=columns, show="headings", selectmode="browse")
-        self.scheduled_signals_tree = tree
-        for key, title, width in (
-            ("group", "GRUPO", 190), ("side", "DIRECCIÓN", 85),
-            ("symbol", "PAR", 90), ("entry", "RANGO DE ENTRADA", 140),
-            ("sl", "SL", 75), ("tp", "TP1 / TP2 / TP3", 180),
-            ("created", "HORA", 75),
-        ):
-            tree.heading(key, text=title)
-            tree.column(key, width=width, anchor="w" if key in {"group", "tp"} else "center")
-        tree.pack(fill="both", expand=True, padx=12)
-        status = tk.Label(window, text="", bg="#10151b", fg="#e0a34a", anchor="w")
-        self.scheduled_signals_status = status
-        status.pack(fill="x", padx=12, pady=(6, 2))
-        actions = tk.Frame(window, bg="#10151b")
-        actions.pack(fill="x", padx=12, pady=(5, 12))
-        tk.Button(actions, text="ACTUALIZAR", command=self._refresh_scheduled_signals,
-                  bg="#344454", fg="white", relief="flat", padx=10, pady=6).pack(side="left")
-        tk.Button(actions, text="DEJAR EN ESPERA", command=window.destroy,
-                  bg="#344454", fg="white", relief="flat", padx=10, pady=6).pack(side="left", padx=6)
-        tk.Button(actions, text="CANCELAR SELECCIONADA", command=self._cancel_selected_scheduled_signal,
-                  bg="#8d3540", fg="white", relief="flat", padx=10, pady=6).pack(side="left", padx=6)
-        tk.Button(actions, text="CANCELAR TODAS", command=self._cancel_all_scheduled_signals,
-                  bg="#6f2c34", fg="white", relief="flat", padx=10, pady=6).pack(side="left")
-        self._apply_theme_to(window, register=True)
-        window.protocol("WM_DELETE_WINDOW", window.destroy)
-        self._refresh_scheduled_signals()
+        self._select_panel_page(self.orders_page)
+        self._select_order_filter("Programadas")
 
     def _refresh_scheduled_signals(self) -> None:
-        window = getattr(self, "scheduled_signals_window", None)
-        tree = getattr(self, "scheduled_signals_tree", None)
-        if window is None or tree is None or not window.winfo_exists():
-            return
-        pending_refresh = getattr(self, "_scheduled_refresh_after", None)
-        if pending_refresh:
-            try:
-                window.after_cancel(pending_refresh)
-            except tk.TclError:
-                pass
-            self._scheduled_refresh_after = None
-        selected = tree.selection()
-        for item in tree.get_children():
-            tree.delete(item)
-        rows = self._pending_signal_rows()
-        for row in rows:
-            tree.insert("", "end", iid=str(row["chat_id"]), values=(
-                row["group"], row["side"], row["symbol"], row["entry"],
-                row["sl"], row["tp"], row["created"],
-            ))
-        status = getattr(self, "scheduled_signals_status", None)
-        if status is not None:
-            status.configure(text=(
-                f"{len(rows)} entrada(s) pendiente(s) de activación en MT5."
-                if rows else "No hay señales programadas esperando entrada."
-            ))
-        for item in selected:
-            if tree.exists(item):
-                tree.selection_set(item)
-        self._scheduled_refresh_after = window.after(1200, self._refresh_scheduled_signals)
+        self._refresh_operations_now()
 
     def _cancel_selected_scheduled_signal(self) -> None:
-        tree = getattr(self, "scheduled_signals_tree", None)
+        tree = getattr(self, "orders_tree", None)
         if tree is None or not tree.selection():
-            messagebox.showinfo("Selecciona una señal", "Elige primero la señal programada que quieres cancelar.", parent=self.scheduled_signals_window)
+            messagebox.showinfo(
+                "Selecciona una orden",
+                "Selecciona una orden programada antes de cancelarla.",
+                parent=self.root,
+            )
             return
-        if not messagebox.askyesno("Cancelar señal programada", "¿Cancelar esta entrada pendiente? No se abrirá si el precio vuelve al rango.", parent=self.scheduled_signals_window):
+        selected = tree.selection()[0]
+        if self._order_state_by_iid.get(selected) != "pending":
+            messagebox.showinfo(
+                "Orden activa",
+                "Solo se pueden cancelar órdenes programadas; las posiciones abiertas no se cierran desde aquí.",
+                parent=self.root,
+            )
             return
-        result = (self.visionarios_manager.cancel_pending_session(tree.selection()[0])
+        session_key = self._order_session_by_iid.get(selected)
+        if not session_key:
+            messagebox.showerror(
+                "No se pudo identificar la orden",
+                "Actualiza la lista y vuelve a seleccionar la orden pendiente.",
+                parent=self.root,
+            )
+            return
+        if not messagebox.askyesno(
+            "Cancelar orden programada",
+            "¿Cancelar las entradas pendientes de esta señal? No se abrirán si el precio vuelve al rango.",
+            parent=self.root,
+        ):
+            return
+        result = (self.visionarios_manager.cancel_pending_session(session_key)
                   if self.visionarios_manager else "Gestor Visionarios no disponible.")
         self.scheduled_signals_status.configure(text=result or "La señal ya no estaba pendiente.")
         self.trade_status.configure(text=result or "La señal ya no estaba pendiente.", fg="#e0a34a")
-        self._refresh_scheduled_signals()
+        self._refresh_operations_now()
 
     def _cancel_all_scheduled_signals(self) -> None:
         rows = self._pending_signal_rows()
@@ -2509,6 +3265,58 @@ class TelegramMonitor:
             self.selected_dialogs = [self.dialogs[index] for index in indices]
             asyncio.run_coroutine_threadsafe(self._start_listener(), self.loop)
 
+    def _cancel_pending_cancel_message(self, chat_id: int, message_id: int) -> bool:
+        key = (int(chat_id), int(message_id))
+        task = self.pending_cancel_message_tasks.pop(key, None)
+        self.pending_cancel_message_deadlines.pop(key, None)
+        if task and not task.done():
+            task.cancel()
+            return True
+        return False
+
+    def _cancel_pending_cancellations_for_dentro(self, chat_id: int) -> int:
+        now = asyncio.get_running_loop().time()
+        keys = [
+            key for key, deadline in self.pending_cancel_message_deadlines.items()
+            if key[0] == int(chat_id) and now < deadline
+        ]
+        return sum(
+            self._cancel_pending_cancel_message(*key)
+            for key in keys
+        )
+
+    def _stage_pending_cancellation(
+        self, chat_id: int, chat_name: str, message_id: int,
+        text: str, reply_to: int | None,
+    ) -> None:
+        key = (int(chat_id), int(message_id))
+        self._cancel_pending_cancel_message(*key)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CANCEL_CONFIRMATION_GRACE_SECONDS
+        self.pending_cancel_message_deadlines[key] = deadline
+
+        async def confirm_after_grace_period():
+            try:
+                await asyncio.sleep(CANCEL_CONFIRMATION_GRACE_SECONDS)
+                async with self.telegram_update_lock:
+                    current = self.pending_cancel_message_tasks.get(key)
+                    if current is not asyncio.current_task():
+                        return
+                    self.pending_cancel_message_tasks.pop(key, None)
+                    self.pending_cancel_message_deadlines.pop(key, None)
+                    result = await asyncio.to_thread(
+                        self.visionarios_manager.cancel_text,
+                        chat_id, chat_name, text, reply_to=reply_to,
+                    )
+                    if result:
+                        self.events.put(("trade_status", result))
+            except asyncio.CancelledError:
+                return
+
+        self.pending_cancel_message_tasks[key] = asyncio.create_task(
+            confirm_after_grace_period()
+        )
+
     async def _start_listener(self) -> None:
         if self.listener_active or not self.selected_dialogs:
             return
@@ -2519,50 +3327,36 @@ class TelegramMonitor:
             chat_name = dialog.name
 
             def cancel_staged_message(chat_id, message_id):
-                key = (int(chat_id), int(message_id))
-                task = self.pending_cancel_message_tasks.pop(key, None)
-                if task and not task.done():
-                    task.cancel()
-                    return True
-                return False
+                return self._cancel_pending_cancel_message(chat_id, message_id)
 
             def stage_cancel_message(chat_id, message_id, text, reply_to):
-                key = (int(chat_id), int(message_id))
-                cancel_staged_message(*key)
-
-                async def confirm_after_grace_period():
-                    try:
-                        await asyncio.sleep(15)
-                        async with self.telegram_update_lock:
-                            current = self.pending_cancel_message_tasks.get(key)
-                            if current is not asyncio.current_task():
-                                return
-                            self.pending_cancel_message_tasks.pop(key, None)
-                            result = await asyncio.to_thread(
-                                self.visionarios_manager.cancel_text,
-                                chat_id, chat_name, text, reply_to=reply_to,
-                            )
-                            if result:
-                                self.events.put(("trade_status", result))
-                    except asyncio.CancelledError:
-                        return
-
-                self.pending_cancel_message_tasks[key] = asyncio.create_task(
-                    confirm_after_grace_period()
+                self._stage_pending_cancellation(
+                    chat_id, chat_name, message_id, text, reply_to,
                 )
 
             async def process_message(event, is_edit=False):
                 msg = event.message
                 text = msg.message or ""
+                visionarios_mode = uses_visionarios_strategy(chat_name)
                 chat_id = int(event.chat_id or target_id)
                 cancellation_key = (chat_id, int(msg.id))
+                cancel_rescinded = False
+                if (not is_edit and visionarios_mode
+                        and _contains_dentro_word(text)):
+                    canceled = self._cancel_pending_cancellations_for_dentro(chat_id)
+                    if canceled:
+                        cancel_rescinded = True
+                        self.events.put((
+                            "trade_status",
+                            "VISIONARIOS · llegó un mensaje con «dentro» durante el minuto de espera; se conserva la señal.",
+                        ))
                 if is_edit and cancellation_key in self.pending_cancel_message_tasks:
                     if _is_cancel_signal_text(text):
                         stage_cancel_message(
                             chat_id, int(msg.id), text,
                             getattr(getattr(msg, "reply_to", None), "reply_to_msg_id", None),
                         )
-                        self.events.put(("trade_status", "VISIONARIOS · revisando cancelación del experto durante 15 segundos."))
+                        self.events.put(("trade_status", "VISIONARIOS · revisando cancelación del experto durante 60 segundos."))
                         return
                     if cancel_staged_message(*cancellation_key):
                         self.events.put(("trade_status", "VISIONARIOS · el experto editó el aviso de cancelación; no se canceló ninguna señal."))
@@ -2598,7 +3392,6 @@ class TelegramMonitor:
                 tp_hit = extract_text_tp_hit(text)
                 if tp_hit is None and sticker_action and sticker_action.startswith("TP"):
                     tp_hit = int(sticker_action[2:])
-                visionarios_mode = uses_visionarios_strategy(chat_name)
                 vision_signal = parse_visionarios_signal(text) if visionarios_mode else None
                 # OroTelegramV2 trades only the two requested sources. Legacy
                 # provider parsers remain out of the execution path here.
@@ -2762,9 +3555,9 @@ class TelegramMonitor:
                     if edit_result:
                         self.events.put(("trade_status", edit_result))
                 if visionarios_mode and operation_mode != "read_only" and self.visionarios_manager:
-                    if _is_cancel_signal_text(text):
+                    if _is_cancel_signal_text(text) and not cancel_rescinded:
                         stage_cancel_message(chat_id, int(msg.id), text, reply_to_message_id)
-                        self.events.put(("trade_status", "VISIONARIOS · cancelación del experto en espera de confirmación (15 segundos)."))
+                        self.events.put(("trade_status", "VISIONARIOS · cancelación del experto en espera de confirmación (60 segundos)."))
                         return
                 if not visionarios_mode and tp_hit and operation_mode == "read_only":
                     self.events.put((
@@ -2808,9 +3601,9 @@ class TelegramMonitor:
                     elif not self.trade_executor:
                         result = "MT5 no disponible; la señal no se ejecutó."
                     elif visionarios_mode:
-                        if _is_cancel_signal_text(text):
+                        if _is_cancel_signal_text(text) and not cancel_rescinded:
                             stage_cancel_message(chat_id, int(msg.id), text, reply_to_message_id)
-                            result = "VISIONARIOS · cancelación del experto en espera de confirmación (15 segundos)."
+                            result = "VISIONARIOS · cancelación del experto en espera de confirmación (60 segundos)."
                         elif not vision_signal:
                             result = "VISIONARIOS · mensaje sin señal operativa completa; no abrí órdenes."
                         elif not self.visionarios_manager:
@@ -2903,15 +3696,15 @@ class TelegramMonitor:
                         deleted_chat_id = None
                 for deleted_id in deleted_ids:
                     if deleted_chat_id is not None:
-                        if (deleted_chat_id, int(deleted_id)) in self.pending_cancel_message_tasks:
-                            task = self.pending_cancel_message_tasks.pop(
-                                (deleted_chat_id, int(deleted_id)), None,
-                            )
-                            if task and not task.done():
-                                task.cancel()
+                        key = (deleted_chat_id, int(deleted_id))
+                        deadline = self.pending_cancel_message_deadlines.get(key)
+                        if (key in self.pending_cancel_message_tasks
+                                and deadline is not None
+                                and asyncio.get_running_loop().time() < deadline):
+                            self._cancel_pending_cancel_message(*key)
                             self.events.put((
                                 "trade_status",
-                                "VISIONARIOS · el experto eliminó el aviso dentro de 15 segundos; cancelación descartada.",
+                                "VISIONARIOS · el experto eliminó el aviso dentro del minuto de espera; se conserva la señal.",
                             ))
                             continue
                     if deleted_chat_id is not None and self.visionarios_manager:
@@ -2929,6 +3722,7 @@ class TelegramMonitor:
                 if not task.done():
                     task.cancel()
             self.pending_cancel_message_tasks.clear()
+            self.pending_cancel_message_deadlines.clear()
             for handler in self.message_handlers.values():
                 self.client.remove_event_handler(handler)
             self.message_handlers.clear()
@@ -2965,6 +3759,7 @@ class TelegramMonitor:
             if not task.done():
                 task.cancel()
         self.pending_cancel_message_tasks.clear()
+        self.pending_cancel_message_deadlines.clear()
         if self.client:
             for handler in self.message_handlers.values():
                 self.client.remove_event_handler(handler)
@@ -3002,7 +3797,8 @@ class TelegramMonitor:
                     qr_image.thumbnail((190, 190))
                     self.qr_image_ref = ImageTk.PhotoImage(qr_image)
                     self.qr_view.configure(image=self.qr_image_ref)
-                    self.qr_view.pack(before=self.workspace, pady=(4, 4))
+                    self._select_panel_page(self.telegram_page)
+                    self.qr_view.pack(before=self.auth_panel, pady=(8, 8))
                     self.qr_button.configure(state="disabled", text="ESCANEA EL QR")
                     self.status.configure(text="En Telegram: Ajustes > Dispositivos > Vincular dispositivo; escanea y confirma.", fg="#e0a34a")
                 elif kind == "connected":
