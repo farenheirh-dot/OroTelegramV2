@@ -26,7 +26,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 try:
@@ -1005,22 +1005,61 @@ class TelegramMonitor:
             "currency": str(account.currency), "trades": trades, "updated": now,
         }
 
+    def _mobile_history_payload(self, page: int) -> dict:
+        page_size = 100
+        entries, total = self.trade_history.list_recent(
+            limit=page_size, offset=page * page_size,
+        )
+        public_fields = (
+            "id", "signal_at", "group_name", "side", "execution_status",
+            "execution_reason", "trade_status", "progress", "close_reason",
+        )
+        public_entries = [
+            {field: entry[field] for field in public_fields}
+            for entry in entries
+        ]
+        return {
+            "ok": True,
+            "entries": public_entries,
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "has_more": (page + 1) * page_size < total,
+        }
+
     def _start_mobile_widget_access(self) -> None:
         if self.mobile_httpd is None:
             owner = self
 
             class MobileHandler(BaseHTTPRequestHandler):
                 def do_GET(self):
-                    if urlparse(self.path).path != "/api/status":
+                    parsed_url = urlparse(self.path)
+                    if parsed_url.path not in ("/api/status", "/api/history"):
                         self.send_error(404)
                         return
-                    if not secrets.compare_digest(
+                    if not owner.mobile_token or not secrets.compare_digest(
                         self.headers.get("Authorization", ""), f"Bearer {owner.mobile_token}"
                     ):
                         self.send_error(401, "Unauthorized")
                         return
+                    if parsed_url.path == "/api/history":
+                        query = parse_qs(parsed_url.query, keep_blank_values=True)
+                        page_values = query.get("page", ["0"])
+                        if (
+                            len(page_values) != 1
+                            or not re.fullmatch(r"[0-9]{1,9}", page_values[0])
+                        ):
+                            self.send_error(400, "Invalid history page")
+                            return
+                        page = int(page_values[0])
+                    else:
+                        page = 0
                     try:
-                        payload = owner._mobile_status_payload()
+                        payload = (
+                            owner._mobile_status_payload()
+                            if parsed_url.path == "/api/status"
+                            else owner._mobile_history_payload(page)
+                        )
                         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1029,7 +1068,7 @@ class TelegramMonitor:
                         self.end_headers()
                         self.wfile.write(body)
                     except Exception:
-                        self.send_error(503, "MT5 status unavailable")
+                        self.send_error(503, "Mobile read-only API unavailable")
 
                 def log_message(self, _fmt, *_args):
                     return

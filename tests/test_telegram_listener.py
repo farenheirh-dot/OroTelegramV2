@@ -525,6 +525,30 @@ class SignalHistoryIntegrationTests(unittest.TestCase):
         self.assertEqual(result["entries"][0]["side"], "BUY")
         self.assertFalse(result["has_more"])
 
+    def test_mobile_history_returns_all_records_in_pages_without_telegram_ids(self):
+        for message_id in range(101):
+            self.history.record_signal(
+                "2026-11-25T18:30:00+00:00",
+                "Gold Signals",
+                "BUY",
+                -10055,
+                message_id,
+            )
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        monitor.trade_history = self.history
+
+        first_page = monitor._mobile_history_payload(0)
+        second_page = monitor._mobile_history_payload(1)
+
+        self.assertEqual(first_page["total"], 101)
+        self.assertEqual(len(first_page["entries"]), 100)
+        self.assertTrue(first_page["has_more"])
+        self.assertEqual(second_page["page"], 1)
+        self.assertEqual(len(second_page["entries"]), 1)
+        self.assertFalse(second_page["has_more"])
+        self.assertNotIn("chat_id", first_page["entries"][0])
+        self.assertNotIn("message_id", first_page["entries"][0])
+
     def test_control_requests_return_balance_and_daily_history(self):
         self.history.initialize_balance(2000, "USD")
         self.history.record_balance_result("trade-a", "TP1", 25)

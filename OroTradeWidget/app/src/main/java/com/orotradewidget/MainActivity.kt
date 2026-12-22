@@ -53,6 +53,9 @@ class MainActivity : Activity() {
         updateButton = findViewById(R.id.update_button)
         findViewById<TextView>(R.id.version_text).text = "Versión ${BuildConfig.VERSION_NAME}"
         updateButton.setOnClickListener { checkForUpdate() }
+        findViewById<Button>(R.id.history_button).setOnClickListener {
+            startActivity(Intent(this, HistoryActivity::class.java))
+        }
         findViewById<Button>(R.id.widget_appearance_button).setOnClickListener {
             showWidgetAppearance()
         }

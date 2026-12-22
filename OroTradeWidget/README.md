@@ -4,7 +4,7 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 
 ## Qué incluye
 
-- Widgets de inicio horizontal y cuadrado, pantalla de operaciones en la app y notificación persistente.
+- Widgets de inicio horizontal y cuadrado, pantalla de operaciones en la app, historial completo de señales y notificación persistente.
 - Operaciones abiertas y pendientes con cotización, beneficio flotante, símbolo, lote y fase de protección de la estrategia.
 - Tras BE +3, conserva el TP original como referencia y oculta el precio de entrada. Al activar Crucero con piso +90, cambia a un medidor dinámico mercado–piso y muestra los pips de distancia.
 - Estado en vivo, sin conexión o con datos desactualizados; signo y flecha indican dirección del P/L sin depender solo del color.
@@ -14,6 +14,7 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 - Servicio foreground con reinicio solicitado al sistema si Android detiene el proceso.
 - Actualizaciones manuales desde GitHub Releases, con verificación SHA-256 e instalación confirmada por Android.
 - Dirección del Bridge y token guardados desde el diálogo de Configuración, fuera de la pantalla principal.
+- Historial completo paginado dentro de la app; la sincronización guarda una copia local para consultarlo sin conexión.
 - Ningún comando para enviar, modificar o cerrar operaciones.
 - Seguimiento visual por fases: SL/BE inicial, BE/TP protegido y piso dinámico de Crucero.
 
@@ -24,7 +25,7 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 La dirección gratuita `workers.dev` funciona como intermediario: OroTelegramV2 publica en KV la URL temporal de Quick Tunnel al iniciar, y el Worker reenvía a esa URL las consultas de OroTradeWidget. El celular conserva una sola dirección; no necesita recibir el enlace nuevo del PC.
 
 1. En Cloudflare, abre **Workers & Pages** y crea un Worker llamado, por ejemplo, `orotelegramv2-bridge`. Activa su subdominio `workers.dev`.
-2. En el editor del Worker, reemplaza el contenido por [`worker/src/index.js`](worker/src/index.js) y despliega.
+2. En el editor del Worker, reemplaza el contenido por [`worker/src/index.js`](worker/src/index.js) y despliega. Si ya tenías un Worker, vuelve a desplegar esta versión para habilitar la ruta `/api/history`.
 3. Crea un namespace de **Workers KV**, por ejemplo `OroBridgeState`.
 4. En el Worker, abre **Settings → Bindings → Add → KV namespace**. Usa `BRIDGE_STATE` como variable y selecciona `OroBridgeState`; vuelve a desplegar.
 5. Abre OroTelegramV2 en el PC y ve a **Ajustes → Configurar enlace automático**. Pulsa **COPIAR** junto a la clave `BRIDGE_PUBLISH_TOKEN`. Si aún no tenías una, el programa la genera y guarda localmente. Puedes cancelar el diálogo mientras terminas el Worker.
@@ -48,11 +49,12 @@ Se requiere Python 3 de 64 bits. MT5 debe estar instalado y abierto en el PC.
 
 1. Instala el APK adjunto a la Release más reciente de OroTelegramV2.
 2. En **Configuración**, pega la dirección HTTPS estable `workers.dev` y el token `MOBILE_API_TOKEN`; pulsa **Conectar · cada 3 s**. Esta configuración se conserva aunque se cierre la app.
-3. Acepta las notificaciones y permite que OroTradeWidget se muestre en la pantalla bloqueada.
-4. Mantén pulsada la pantalla de inicio, abre **Widgets** y añade **OroTradeWidget · Cuadrado** o **OroTradeWidget · Horizontal**.
-5. En la app, pulsa **Personalizar widgets**, prueba los fondos y pulsa **Aplicar** para actualizar ambos formatos.
-6. En HiOS, permite mostrar contenido de notificaciones en la pantalla bloqueada y deja OroTradeWidget sin restricciones de batería.
-7. La versión instalada aparece al final de la pantalla principal. Para actualizar, pulsa **Buscar actualización** y confirma la instalación cuando Android lo solicite.
+3. Pulsa **Historial completo** para descargar todas las señales registradas en el PC; queda una copia en el teléfono y puede consultarse sin conexión después de sincronizar.
+4. Acepta las notificaciones y permite que OroTradeWidget se muestre en la pantalla bloqueada.
+5. Mantén pulsada la pantalla de inicio, abre **Widgets** y añade **OroTradeWidget · Cuadrado** o **OroTradeWidget · Horizontal**.
+6. En la app, pulsa **Personalizar widgets**, prueba los fondos y pulsa **Aplicar** para actualizar ambos formatos.
+7. En HiOS, permite mostrar contenido de notificaciones en la pantalla bloqueada y deja OroTradeWidget sin restricciones de batería.
+8. La versión instalada aparece al final de la pantalla principal. Para actualizar, pulsa **Buscar actualización** y confirma la instalación cuando Android lo solicite.
 
 El celular puede estar en datos móviles o en otra Wi-Fi. El PC, MT5 y OroTelegramV2 deben permanecer activos y con Internet. Al reiniciar OroTelegramV2, el Worker recibe automáticamente la nueva URL temporal; no hay que cambiar la configuración del celular. KV puede tardar un poco en propagar el cambio y OroTradeWidget volverá a consultar cada 3 segundos.
 

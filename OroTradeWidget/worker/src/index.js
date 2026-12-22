@@ -76,7 +76,10 @@ export default {
       return jsonResponse({ ok: true });
     }
 
-    if (pathname === "/api/status" && request.method === "GET") {
+    if (
+      (pathname === "/api/status" || pathname === "/api/history")
+      && request.method === "GET"
+    ) {
       if (!await matchesBearer(request, env.MOBILE_API_TOKEN)) {
         return jsonResponse({ ok: false, error: "No autorizado" }, 401);
       }
@@ -92,7 +95,7 @@ export default {
 
       let upstream;
       try {
-        upstream = await fetch(`${tunnelUrl}/api/status`, {
+        upstream = await fetch(`${tunnelUrl}${pathname}${new URL(request.url).search}`, {
           headers: {
             "Authorization": request.headers.get("Authorization"),
             "Accept": "application/json",

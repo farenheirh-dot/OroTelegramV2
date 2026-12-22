@@ -1,5 +1,10 @@
 # Historial de versiones
 
+## 1.59 - 2026-12-22
+
+- Agregar a OroTradeWidget una vista paginada con todo el historial de señales registrado en OroTelegramV2
+- Sincronizarlo por la API autenticada de solo lectura y conservar una copia local en Android para consulta sin conexión
+
 ## 1.58 - 2026-12-22
 
 - Al confirmarse una cancelación del experto, cerrar posiciones activas y cancelar órdenes pendientes de la señal

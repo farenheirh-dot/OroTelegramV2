@@ -7,6 +7,7 @@
             <Button android:id="@+id/stop_button" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Detener" />
             <Button android:id="@+id/config_button" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="⚙ Config." android:contentDescription="Configuración de conexión" />
         </LinearLayout>
+        <Button android:id="@+id/history_button" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="Historial completo" />
         <Button android:id="@+id/widget_appearance_button" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="Personalizar widgets" />
         <Button android:id="@+id/update_button" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp" android:text="Buscar actualización" />
         <TextView android:id="@+id/status_text" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:text="Configura la conexión desde ⚙." android:textColor="#E8C977" android:textSize="13sp" />
