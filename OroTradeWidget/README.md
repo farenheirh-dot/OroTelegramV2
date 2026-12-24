@@ -4,7 +4,7 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 
 ## Qué incluye
 
-- Widgets de inicio horizontal y cuadrado, pantalla de operaciones en la app, historial completo de señales y notificación persistente.
+- Widgets de inicio horizontal y cuadrado, pantalla de operaciones en la app, historial de operaciones cerradas y notificación persistente.
 - Operaciones abiertas y pendientes con cotización, beneficio flotante, símbolo, lote y fase de protección de la estrategia.
 - Tras BE +3, conserva el TP original como referencia y oculta el precio de entrada. Al activar Crucero con piso +90, cambia a un medidor dinámico mercado–piso y muestra los pips de distancia.
 - Estado en vivo, sin conexión o con datos desactualizados; signo y flecha indican dirección del P/L sin depender solo del color.
@@ -14,7 +14,7 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 - Servicio foreground con reinicio solicitado al sistema si Android detiene el proceso.
 - Actualizaciones manuales desde GitHub Releases, con verificación SHA-256 e instalación confirmada por Android.
 - Dirección del Bridge y token guardados desde el diálogo de Configuración, fuera de la pantalla principal.
-- Historial completo paginado dentro de la app; la sincronización guarda una copia local para consultarlo sin conexión.
+- Historial paginado de operaciones cerradas, con resultado monetario, pips, lotaje y tipo de cierre; incluye acumulados del día, semana (lunes a domingo) y mes según la hora local del PC. Al tocar el resultado se despliegan niveles de señal, patas ejecutadas y cronología registrada por el backend. La sincronización guarda una copia local para consultarlo sin conexión.
 - Ningún comando para enviar, modificar o cerrar operaciones.
 - Seguimiento visual por fases: SL/BE inicial, BE/TP protegido y piso dinámico de Crucero.
 
@@ -49,7 +49,7 @@ Se requiere Python 3 de 64 bits. MT5 debe estar instalado y abierto en el PC.
 
 1. Instala el APK adjunto a la Release más reciente de OroTelegramV2.
 2. En **Configuración**, pega la dirección HTTPS estable `workers.dev` y el token `MOBILE_API_TOKEN`; pulsa **Conectar · cada 3 s**. Esta configuración se conserva aunque se cierre la app.
-3. Pulsa **Historial completo** para descargar todas las señales registradas en el PC; queda una copia en el teléfono y puede consultarse sin conexión después de sincronizar.
+3. Pulsa **Historial completo** para descargar las operaciones cerradas registradas en el PC; queda una copia en el teléfono y puede consultarse sin conexión después de sincronizar.
 4. Acepta las notificaciones y permite que OroTradeWidget se muestre en la pantalla bloqueada.
 5. Mantén pulsada la pantalla de inicio, abre **Widgets** y añade **OroTradeWidget · Cuadrado** o **OroTradeWidget · Horizontal**.
 6. En la app, pulsa **Personalizar widgets**, prueba los fondos y pulsa **Aplicar** para actualizar ambos formatos.

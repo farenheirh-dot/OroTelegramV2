@@ -1,5 +1,11 @@
 # Historial de versiones
 
+## 1.60 - 2026-12-24
+
+- Anular inmediatamente una cancelación pendiente si la señal alcanza BE durante los 60 segundos de espera; validar de nuevo BE antes de cerrar o reintentar
+- Ignorar cancelaciones del experto en señales ya protegidas en BE y mantener vinculada la cancelación a su señal original
+- Guardar niveles, patas ejecutadas y eventos para desplegar el detalle de operaciones cerradas en el historial Android
+
 ## 1.59 - 2026-12-22
 
 - Agregar a OroTradeWidget una vista paginada con todo el historial de señales registrado en OroTelegramV2

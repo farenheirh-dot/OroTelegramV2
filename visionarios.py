@@ -1073,14 +1073,56 @@ class VisionariosTradeManager:
             return True
         return False
 
-    def cancel_text(self, chat_id, group_name, text, *, reply_to=None):
+    def _active_cancel_candidates(self, chat_id, group_name):
+        return [
+            session for session in self.sessions.values()
+            if int(session.get("chat_id", 0)) == int(chat_id)
+            and normalize_group_name(session.get("group")) == normalize_group_name(group_name)
+            and session.get("status") not in {"closed", "cancelled"}
+        ]
+
+    @staticmethod
+    def _session_is_protected(session):
+        legs = (
+            session.get("initial", [])
+            + session.get("reentry_orders", [])
+            + session.get("race_losers", [])
+        )
+        return any(leg.get("be_done") for leg in legs)
+
+    def cancellation_target_message_id(self, chat_id, group_name, *, reply_to=None):
+        if not uses_visionarios_strategy(group_name):
+            return None
+        with self.lock:
+            candidates = self._active_cancel_candidates(chat_id, group_name)
+            if reply_to is not None:
+                candidates = [
+                    session for session in candidates
+                    if int(session.get("message_id", -1)) == int(reply_to)
+                ]
+            if len(candidates) != 1:
+                return None
+            return int(candidates[0].get("message_id", -1))
+
+    def signal_is_protected(self, chat_id, message_id):
+        with self.lock:
+            for session in self.sessions.values():
+                if (
+                    int(session.get("chat_id", 0)) == int(chat_id)
+                    and int(session.get("message_id", -1)) == int(message_id)
+                    and session.get("status") not in {"closed", "cancelled"}
+                ):
+                    return self._session_is_protected(session)
+        return False
+
+    def cancel_text(
+        self, chat_id, group_name, text, *, reply_to=None,
+        expected_message_id=None, require_expected_message_id=False,
+    ):
         if not uses_visionarios_strategy(group_name) or not re.search(r"\b(?:CANCELADA|CANCELEN)\b", unicodedata.normalize("NFKC", text or "").upper()):
             return None
         with self.lock:
-            candidates = [session for session in self.sessions.values()
-                          if int(session.get("chat_id", 0)) == int(chat_id)
-                          and normalize_group_name(session.get("group")) == normalize_group_name(group_name)
-                          and session.get("status") not in {"closed", "cancelled"}]
+            candidates = self._active_cancel_candidates(chat_id, group_name)
             if reply_to is not None:
                 candidates = [
                     session for session in candidates
@@ -1092,8 +1134,26 @@ class VisionariosTradeManager:
                 return "VISIONARIOS · cancelación ambigua: responde al mensaje de la señal para identificar cuál cerrar."
             if not candidates:
                 return "VISIONARIOS · no encontré una señal activa relacionada para cancelar."
+            if require_expected_message_id and expected_message_id is None:
+                return "VISIONARIOS · no pude identificar con seguridad la señal; no ejecuté la cancelación."
+            if expected_message_id is not None:
+                candidates = [
+                    session for session in candidates
+                    if int(session.get("message_id", -1)) == int(expected_message_id)
+                ]
+                if not candidates:
+                    return "VISIONARIOS · la señal identificada ya no está activa; no cerré otra señal."
 
             session = candidates[0]
+            if self._session_is_protected(session):
+                log_event(
+                    "expert_cancel_ignored_protected_signal",
+                    chat_id=int(chat_id),
+                    signal_message_id=int(session.get("message_id", -1)),
+                    group=group_name,
+                    reply_to=reply_to,
+                )
+                return "VISIONARIOS · señal protegida en BE; ignoré la cancelación del experto."
             session["cancel_reentry"] = True
             session["expert_cancel_pending"] = True
             if not self._close_session(
@@ -1117,6 +1177,16 @@ class VisionariosTradeManager:
     def _retry_expert_cancellation(self, session):
         if not session.get("expert_cancel_pending"):
             return False
+        if self._session_is_protected(session):
+            session.pop("expert_cancel_pending", None)
+            self._save()
+            log_event(
+                "expert_cancel_retry_ignored_protected_signal",
+                chat_id=session.get("chat_id"),
+                signal_message_id=session.get("message_id"),
+                group=session.get("group"),
+            )
+            return True
         session["cancel_reentry"] = True
         if not self._close_session(
             session, "Cancelación del experto", notify_closures=False,

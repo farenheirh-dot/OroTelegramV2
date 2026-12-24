@@ -22,6 +22,29 @@ class TradeHistoryTests(unittest.TestCase):
             message_id,
         )
 
+    def close_visionarios(
+        self, message_id, closed_at, profit, pips, volume, outcome="TP",
+    ):
+        signal_id = self.record(message_id=message_id)
+        self.history.apply_trade_event({
+            "type": "visionarios_closed",
+            "chat_id": -10055,
+            "message_id": message_id,
+            "profit": profit,
+            "total_pips": pips,
+            "closed_at": closed_at,
+            "outcome": outcome,
+            "currency": "USD",
+            "legs": [{
+                "stage": "initial",
+                "realized_profit": profit,
+                "realized_pips": pips,
+                "volume": volume,
+                "exit_reason": outcome.casefold(),
+            }],
+        })
+        return signal_id
+
     def test_records_ignored_reason_and_deduplicates_telegram_message(self):
         signal_id = self.record()
         duplicate_id = self.record()
@@ -44,6 +67,9 @@ class TradeHistoryTests(unittest.TestCase):
         event = {
             "chat_id": -10055,
             "message_id": 101,
+            "symbol": "XAUUSD-VIP",
+            "volume": 0.01,
+            "tickets": [201, 202],
         }
         self.history.apply_trade_event({"type": "opened", **event})
         self.history.apply_trade_event({"type": "tp_hit", "level": 1, **event})
@@ -59,6 +85,8 @@ class TradeHistoryTests(unittest.TestCase):
         self.assertEqual(entries[0]["execution_status"], "executed")
         self.assertEqual(entries[0]["trade_status"], "closed")
         self.assertEqual(entries[0]["close_reason"], "TP3")
+        self.assertEqual(entries[0]["symbol"], "XAUUSD-VIP")
+        self.assertAlmostEqual(entries[0]["lot_size"], 0.02)
         self.assertIsNone(entries[0]["progress"])
 
     def test_expert_cancellation_closes_executed_trades_and_ignores_pending_only(self):
@@ -235,6 +263,219 @@ class TradeHistoryTests(unittest.TestCase):
         self.assertEqual(total, 1)
         self.assertEqual(rows[0]["daily_profit"], 11.5)
         self.assertEqual(rows[0]["closing_balance"], 1011.5)
+
+    def test_mobile_history_returns_only_closed_trades_with_realized_metrics(self):
+        self.record(message_id=110)
+        ignored_id = self.record(message_id=111)
+        self.history.update_signal(
+            ignored_id,
+            execution_status="ignored",
+            execution_reason="Señal ignorada.",
+        )
+        self.close_visionarios(
+            112, "2026-12-23T08:30:00-05:00", 10.25, 12.5, 0.03,
+            outcome="BreakEven",
+        )
+
+        entries, total = self.history.list_recent(closed_only=True)
+
+        self.assertEqual(total, 1)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["realized_profit"], 10.25)
+        self.assertEqual(entries[0]["realized_pips"], 12.5)
+        self.assertAlmostEqual(entries[0]["lot_size"], 0.03)
+        self.assertEqual(entries[0]["currency"], "USD")
+        self.assertEqual(entries[0]["close_type"], "BE")
+        self.assertEqual(entries[0]["trade_status"], "closed")
+
+    def test_mobile_lot_size_updates_when_a_pending_visionarios_leg_fills(self):
+        signal_id = self.record(message_id=117)
+        self.history.apply_trade_event({
+            "type": "visionarios_opened",
+            "chat_id": -10055,
+            "message_id": 117,
+            "legs": [{"pending": True, "volume": 0.03}],
+        })
+        self.history.apply_trade_event({
+            "type": "visionarios_pending_filled",
+            "chat_id": -10055,
+            "message_id": 117,
+            "legs": [{
+                "pending": False,
+                "position_id": 901,
+                "volume": 0.03,
+            }],
+        })
+
+        entries, _ = self.history.list_recent()
+
+        self.assertEqual(entries[0]["id"], signal_id)
+        self.assertAlmostEqual(entries[0]["lot_size"], 0.03)
+
+    def test_closed_lot_size_falls_back_to_event_volume_per_executed_leg(self):
+        signal_id = self.record(message_id=118)
+        self.history.apply_trade_event({
+            "type": "visionarios_closed",
+            "chat_id": -10055,
+            "message_id": 118,
+            "profit": 5.0,
+            "total_pips": 20.0,
+            "volume": 0.02,
+            "closed_at": "2026-12-23T08:30:00-05:00",
+            "outcome": "Cierre",
+            "legs": [
+                {
+                    "stage": "initial",
+                    "position_id": 901,
+                    "realized_profit": 2.5,
+                    "realized_pips": 10.0,
+                },
+                {
+                    "stage": "reentry",
+                    "position_id": 902,
+                    "realized_profit": 2.5,
+                    "realized_pips": 10.0,
+                },
+            ],
+        })
+
+        entries, _ = self.history.list_recent()
+
+        self.assertEqual(entries[0]["id"], signal_id)
+        self.assertAlmostEqual(entries[0]["lot_size"], 0.04)
+
+    def test_mobile_history_returns_trade_plan_and_deduplicated_timeline(self):
+        signal_id = self.record(message_id=119)
+        opening_leg = {
+            "stage": "initial",
+            "tp_index": 1,
+            "pending": False,
+            "ticket": 901,
+            "position_id": 901,
+            "volume": 0.02,
+            "entry_price": 4012.65,
+            "sl": 4006.90,
+            "tp": 4022.65,
+            "signal_tp": 4022.65,
+        }
+        self.history.apply_trade_event({
+            "type": "visionarios_opened",
+            "chat_id": -10055,
+            "message_id": 119,
+            "symbol": "XAUUSD-VIP",
+            "side": "BUY",
+            "entry": 4012.40,
+            "entry_sl": 4006.90,
+            "targets": [4022.65],
+            "reentry": 4007.40,
+            "reentry_sl": 4002.40,
+            "currency": "USD",
+            "legs": [opening_leg],
+        })
+        be_event = {
+            "type": "visionarios_be",
+            "chat_id": -10055,
+            "message_id": 119,
+            "symbol": "XAUUSD-VIP",
+            "leg": {**opening_leg, "be_done": True, "sl": 4012.95},
+        }
+        self.history.apply_trade_event(be_event)
+        self.history.apply_trade_event(be_event)
+        closing_leg = {
+            **opening_leg,
+            "exit_reason": "tp",
+            "realized_profit": 20.0,
+            "realized_pips": 20.0,
+        }
+        self.history.apply_trade_event({
+            "type": "visionarios_leg_closed",
+            "chat_id": -10055,
+            "message_id": 119,
+            "symbol": "XAUUSD-VIP",
+            "leg": closing_leg,
+            "entry_price": 4012.65,
+            "exit_price": 4022.65,
+            "profit": 20.0,
+            "pips": 20.0,
+            "closed_at": "2026-12-23T14:52:00-05:00",
+        })
+        self.history.apply_trade_event({
+            "type": "visionarios_closed",
+            "chat_id": -10055,
+            "message_id": 119,
+            "symbol": "XAUUSD-VIP",
+            "side": "BUY",
+            "profit": 20.0,
+            "total_pips": 20.0,
+            "closed_at": "2026-12-23T14:52:00-05:00",
+            "outcome": "TP",
+            "legs": [closing_leg],
+        })
+
+        entries, _ = self.history.list_recent(closed_only=True)
+
+        self.assertEqual(entries[0]["id"], signal_id)
+        details = entries[0]["details"]
+        self.assertEqual(details["symbol"], "XAUUSD-VIP")
+        self.assertEqual(details["entry"], 4012.40)
+        self.assertEqual(details["entry_sl"], 4006.90)
+        self.assertEqual(details["targets"], [4022.65])
+        self.assertEqual(details["reentry"], 4007.40)
+        self.assertEqual(details["reentry_sl"], 4002.40)
+        self.assertEqual(details["legs"][0]["exit_price"], 4022.65)
+        event_types = [event["type"] for event in entries[0]["events"]]
+        self.assertEqual(event_types.count("visionarios_be"), 1)
+        self.assertEqual(
+            event_types,
+            [
+                "visionarios_opened", "visionarios_be",
+                "visionarios_leg_closed", "visionarios_closed",
+            ],
+        )
+
+    def test_mobile_summary_uses_close_date_and_monday_week_boundary(self):
+        day_id = self.close_visionarios(
+            113, "2026-12-23T08:30:00-05:00", 12.0, 10.0, 0.03,
+        )
+        monday_id = self.close_visionarios(
+            114, "2026-12-21T08:30:00-05:00", -3.25, -4.0, 0.03,
+            outcome="SL",
+        )
+        sunday_id = self.close_visionarios(
+            115, "2026-12-20T08:30:00-05:00", 2.5, 2.0, 0.03,
+        )
+
+        summary = self.history.mobile_history_summary(
+            datetime.fromisoformat("2026-12-23T12:00:00-05:00"),
+        )
+
+        self.assertEqual(summary["day"]["profit"], 12.0)
+        self.assertEqual(summary["day"]["pips"], 10.0)
+        self.assertEqual(summary["week"]["profit"], 8.75)
+        self.assertEqual(summary["week"]["pips"], 6.0)
+        self.assertEqual(summary["month"]["profit"], 11.25)
+        self.assertEqual(summary["month"]["pips"], 8.0)
+        self.assertEqual(summary["month"]["currency"], "USD")
+        self.assertEqual(summary["day"]["record_ids"], [day_id])
+        self.assertEqual(set(summary["week"]["record_ids"]), {day_id, monday_id})
+        self.assertEqual(
+            set(summary["month"]["record_ids"]), {day_id, monday_id, sunday_id},
+        )
+
+    def test_mobile_summary_marks_legacy_closures_without_close_time_unattributed(self):
+        signal_id = self.record(message_id=116)
+        self.history.update_signal(
+            signal_id,
+            execution_status="executed",
+            execution_reason="Operación cerrada.",
+            trade_status="closed",
+        )
+
+        summary = self.history.mobile_history_summary(
+            datetime.fromisoformat("2026-12-23T12:00:00-05:00"),
+        )
+
+        self.assertEqual(summary["unattributed"], 1)
 
 
 if __name__ == "__main__":
