@@ -687,6 +687,7 @@ class TelegramMonitor:
         self.edited_handlers: dict[int, object] = {}
         self.pending_cancel_message_tasks: dict[tuple[int, int], asyncio.Task] = {}
         self.pending_cancel_message_deadlines: dict[tuple[int, int], float] = {}
+        self.pending_cancel_message_targets: dict[tuple[int, int], int] = {}
         self.deletion_handler = None
         self.telegram_update_lock = None
         self.mt5_monitor_task = None
@@ -694,7 +695,7 @@ class TelegramMonitor:
         self.trade_executor = TelegramTradeExecutor() if TelegramTradeExecutor else None
         self.visionarios_manager = VisionariosTradeManager(
             self.trade_executor,
-            notify=lambda event: self.events.put(("trade_notification", event)),
+            notify=self._on_visionarios_notification,
         ) if self.trade_executor else None
         self.visionarios_cruise_var = tk.BooleanVar(
             value=(self.visionarios_manager.cruise_enabled
@@ -1008,11 +1009,13 @@ class TelegramMonitor:
     def _mobile_history_payload(self, page: int) -> dict:
         page_size = 100
         entries, total = self.trade_history.list_recent(
-            limit=page_size, offset=page * page_size,
+            limit=page_size, offset=page * page_size, closed_only=True,
         )
         public_fields = (
-            "id", "signal_at", "group_name", "side", "execution_status",
+            "id", "signal_at", "group_name", "side", "symbol", "execution_status",
             "execution_reason", "trade_status", "progress", "close_reason",
+            "close_type", "closed_at", "lot_size", "realized_profit",
+            "realized_pips", "currency", "details", "events",
         )
         public_entries = [
             {field: entry[field] for field in public_fields}
@@ -1025,6 +1028,7 @@ class TelegramMonitor:
             "page_size": page_size,
             "total": total,
             "has_more": (page + 1) * page_size < total,
+            "summary": self.trade_history.mobile_history_summary(),
         }
 
     def _start_mobile_widget_access(self) -> None:
@@ -3304,14 +3308,47 @@ class TelegramMonitor:
             self.selected_dialogs = [self.dialogs[index] for index in indices]
             asyncio.run_coroutine_threadsafe(self._start_listener(), self.loop)
 
+    def _on_visionarios_notification(self, event: dict) -> None:
+        self.events.put(("trade_notification", event))
+        if event.get("type") != "visionarios_be":
+            return
+        loop = self.loop
+        chat_id = event.get("chat_id")
+        message_id = event.get("message_id")
+        if loop and loop.is_running() and chat_id is not None and message_id is not None:
+            loop.call_soon_threadsafe(
+                self._cancel_pending_cancellations_for_protected_signal,
+                int(chat_id),
+                int(message_id),
+            )
+
     def _cancel_pending_cancel_message(self, chat_id: int, message_id: int) -> bool:
         key = (int(chat_id), int(message_id))
         task = self.pending_cancel_message_tasks.pop(key, None)
         self.pending_cancel_message_deadlines.pop(key, None)
+        self.pending_cancel_message_targets.pop(key, None)
         if task and not task.done():
             task.cancel()
             return True
         return False
+
+    def _cancel_pending_cancellations_for_protected_signal(
+        self, chat_id: int, signal_message_id: int,
+    ) -> int:
+        keys = [
+            key for key, target in self.pending_cancel_message_targets.items()
+            if key[0] == int(chat_id) and target == int(signal_message_id)
+        ]
+        canceled = sum(
+            self._cancel_pending_cancel_message(*key)
+            for key in keys
+        )
+        if canceled:
+            self.events.put((
+                "trade_status",
+                "VISIONARIOS · señal protegida en BE; cancelación del experto anulada.",
+            ))
+        return canceled
 
     def _cancel_pending_cancellations_for_dentro(self, chat_id: int) -> int:
         now = asyncio.get_running_loop().time()
@@ -3330,6 +3367,25 @@ class TelegramMonitor:
     ) -> None:
         key = (int(chat_id), int(message_id))
         self._cancel_pending_cancel_message(*key)
+        manager = self.visionarios_manager
+        target_message_id = (
+            manager.cancellation_target_message_id(
+                chat_id, chat_name, reply_to=reply_to,
+            )
+            if manager else None
+        )
+        if reply_to is not None:
+            target_message_id = int(reply_to)
+        if manager and target_message_id is not None and manager.signal_is_protected(
+            chat_id, target_message_id,
+        ):
+            self.events.put((
+                "trade_status",
+                "VISIONARIOS · señal protegida en BE; ignoré la cancelación del experto.",
+            ))
+            return
+        if target_message_id is not None:
+            self.pending_cancel_message_targets[key] = int(target_message_id)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + CANCEL_CONFIRMATION_GRACE_SECONDS
         self.pending_cancel_message_deadlines[key] = deadline
@@ -3343,9 +3399,14 @@ class TelegramMonitor:
                         return
                     self.pending_cancel_message_tasks.pop(key, None)
                     self.pending_cancel_message_deadlines.pop(key, None)
+                    expected_message_id = self.pending_cancel_message_targets.pop(
+                        key, None,
+                    )
                     result = await asyncio.to_thread(
                         self.visionarios_manager.cancel_text,
                         chat_id, chat_name, text, reply_to=reply_to,
+                        expected_message_id=expected_message_id,
+                        require_expected_message_id=True,
                     )
                     if result:
                         self.events.put(("trade_status", result))
@@ -3762,6 +3823,7 @@ class TelegramMonitor:
                     task.cancel()
             self.pending_cancel_message_tasks.clear()
             self.pending_cancel_message_deadlines.clear()
+            self.pending_cancel_message_targets.clear()
             for handler in self.message_handlers.values():
                 self.client.remove_event_handler(handler)
             self.message_handlers.clear()
@@ -3799,6 +3861,7 @@ class TelegramMonitor:
                 task.cancel()
         self.pending_cancel_message_tasks.clear()
         self.pending_cancel_message_deadlines.clear()
+        self.pending_cancel_message_targets.clear()
         if self.client:
             for handler in self.message_handlers.values():
                 self.client.remove_event_handler(handler)

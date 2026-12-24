@@ -52,6 +52,7 @@ class CancellationConfirmationTests(unittest.TestCase):
             expired_key: 9.0,
             other_chat_key: 70.0,
         }
+        monitor.pending_cancel_message_targets = {}
 
         with patch(
             "telegram_listener.asyncio.get_running_loop",
@@ -73,10 +74,13 @@ class CancellationConfirmationFlowTests(unittest.IsolatedAsyncioTestCase):
         monitor = TelegramMonitor.__new__(TelegramMonitor)
         monitor.pending_cancel_message_tasks = {}
         monitor.pending_cancel_message_deadlines = {}
+        monitor.pending_cancel_message_targets = {}
         monitor.telegram_update_lock = asyncio.Lock()
         monitor.events = queue.Queue()
         monitor.visionarios_manager = SimpleNamespace(
             cancel_text=Mock(return_value="cancelled"),
+            cancellation_target_message_id=Mock(return_value=15),
+            signal_is_protected=Mock(return_value=False),
         )
 
         with patch(
@@ -92,6 +96,7 @@ class CancellationConfirmationFlowTests(unittest.IsolatedAsyncioTestCase):
         sleep.assert_awaited_once_with(CANCEL_CONFIRMATION_GRACE_SECONDS)
         monitor.visionarios_manager.cancel_text.assert_called_once_with(
             -1001, "VISIONARIOS VIP", "CANCELEN", reply_to=15,
+            expected_message_id=15, require_expected_message_id=True,
         )
         self.assertEqual(
             monitor.events.get_nowait(),
@@ -99,6 +104,63 @@ class CancellationConfirmationFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertNotIn((-1001, 21), monitor.pending_cancel_message_tasks)
         self.assertNotIn((-1001, 21), monitor.pending_cancel_message_deadlines)
+
+    async def test_protection_event_immediately_cancels_only_its_staged_expert_cancel(self):
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        monitor.loop = asyncio.get_running_loop()
+        monitor.events = queue.Queue()
+        first = Mock()
+        first.done.return_value = False
+        other_signal = Mock()
+        other_signal.done.return_value = False
+        monitor.pending_cancel_message_tasks = {
+            (-1001, 31): first,
+            (-1001, 32): other_signal,
+        }
+        monitor.pending_cancel_message_deadlines = {
+            (-1001, 31): 100.0,
+            (-1001, 32): 100.0,
+        }
+        monitor.pending_cancel_message_targets = {
+            (-1001, 31): 15,
+            (-1001, 32): 16,
+        }
+
+        monitor._on_visionarios_notification({
+            "type": "visionarios_be",
+            "chat_id": -1001,
+            "message_id": 15,
+        })
+        await asyncio.sleep(0)
+
+        first.cancel.assert_called_once()
+        other_signal.cancel.assert_not_called()
+        self.assertNotIn((-1001, 31), monitor.pending_cancel_message_tasks)
+        self.assertIn((-1001, 32), monitor.pending_cancel_message_tasks)
+        self.assertEqual(monitor.events.get_nowait()[0], "trade_notification")
+        status = monitor.events.get_nowait()
+        self.assertEqual(status[0], "trade_status")
+        self.assertIn("anulada", status[1])
+
+    async def test_expert_cancel_is_not_staged_if_target_signal_is_already_protected(self):
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        monitor.pending_cancel_message_tasks = {}
+        monitor.pending_cancel_message_deadlines = {}
+        monitor.pending_cancel_message_targets = {}
+        monitor.events = queue.Queue()
+        monitor.visionarios_manager = SimpleNamespace(
+            cancellation_target_message_id=Mock(return_value=15),
+            signal_is_protected=Mock(return_value=True),
+        )
+
+        monitor._stage_pending_cancellation(
+            -1001, "VISIONARIOS VIP", 21, "CANCELEN", 15,
+        )
+
+        self.assertEqual(monitor.pending_cancel_message_tasks, {})
+        self.assertEqual(monitor.pending_cancel_message_deadlines, {})
+        self.assertEqual(monitor.pending_cancel_message_targets, {})
+        self.assertIn("protegida en BE", monitor.events.get_nowait()[1])
 
 
 class ListenerStartupTests(unittest.IsolatedAsyncioTestCase):
@@ -127,6 +189,9 @@ class ListenerStartupTests(unittest.IsolatedAsyncioTestCase):
         monitor.selected_dialogs = [SimpleNamespace(id=-1001, name="Test group")]
         monitor.client = client
         monitor.message_handlers = {}
+        monitor.pending_cancel_message_tasks = {}
+        monitor.pending_cancel_message_deadlines = {}
+        monitor.pending_cancel_message_targets = {}
         monitor.events = queue.Queue()
         monitor._poll_market_tp_loop = lambda: asyncio.sleep(0)
         return monitor
@@ -525,15 +590,33 @@ class SignalHistoryIntegrationTests(unittest.TestCase):
         self.assertEqual(result["entries"][0]["side"], "BUY")
         self.assertFalse(result["has_more"])
 
-    def test_mobile_history_returns_all_records_in_pages_without_telegram_ids(self):
+    def test_mobile_history_returns_closed_trades_in_pages_without_telegram_ids(self):
         for message_id in range(101):
-            self.history.record_signal(
+            signal_id = self.history.record_signal(
                 "2026-11-25T18:30:00+00:00",
                 "Gold Signals",
                 "BUY",
                 -10055,
                 message_id,
             )
+            self.history.update_signal(
+                signal_id,
+                execution_status="executed",
+                execution_reason="Operación cerrada.",
+                trade_status="closed",
+            )
+        ignored_id = self.history.record_signal(
+            "2026-11-25T18:30:00+00:00",
+            "Gold Signals",
+            "SELL",
+            -10055,
+            102,
+        )
+        self.history.update_signal(
+            ignored_id,
+            execution_status="ignored",
+            execution_reason="Señal ignorada.",
+        )
         monitor = TelegramMonitor.__new__(TelegramMonitor)
         monitor.trade_history = self.history
 
@@ -548,6 +631,9 @@ class SignalHistoryIntegrationTests(unittest.TestCase):
         self.assertFalse(second_page["has_more"])
         self.assertNotIn("chat_id", first_page["entries"][0])
         self.assertNotIn("message_id", first_page["entries"][0])
+        self.assertIn("details", first_page["entries"][0])
+        self.assertIn("events", first_page["entries"][0])
+        self.assertIn("summary", first_page)
 
     def test_control_requests_return_balance_and_daily_history(self):
         self.history.initialize_balance(2000, "USD")

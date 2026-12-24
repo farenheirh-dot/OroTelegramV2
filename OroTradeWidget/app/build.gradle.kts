@@ -19,8 +19,8 @@ android {
         applicationId = "com.orotradewidget"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.4.2"
+        versionCode = 13
+        versionName = "0.4.6"
     }
 }
 

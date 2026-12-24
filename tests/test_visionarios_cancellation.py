@@ -127,6 +127,64 @@ class ExpertCancellationTests(unittest.TestCase):
         self.assertIn("ambigua", ambiguous)
         self.assertIn("no cerré ninguna otra", unmatched)
 
+    def test_expert_cancellation_is_ignored_after_a_leg_reaches_breakeven(self):
+        session = self.make_session(
+            51,
+            initial=[{"pending": False, "be_done": True}],
+        )
+        manager = self.make_manager([session])
+
+        with patch("visionarios.log_event"):
+            result = manager.cancel_text(
+                -100123, "VISIONARIOS VIP", "CANCELEN",
+            )
+
+        manager._close_session.assert_not_called()
+        self.assertNotIn("expert_cancel_pending", session)
+        self.assertIn("protegida en BE", result)
+        self.assertEqual(
+            manager.cancellation_target_message_id(
+                -100123, "VISIONARIOS VIP",
+            ),
+            51,
+        )
+        self.assertTrue(manager.signal_is_protected(-100123, 51))
+
+    def test_confirmed_cancel_cannot_switch_to_a_different_signal(self):
+        original = self.make_session(51)
+        manager = self.make_manager([original])
+        target_message_id = manager.cancellation_target_message_id(
+            -100123, "VISIONARIOS VIP",
+        )
+        replacement = self.make_session(52)
+        manager.sessions = {replacement["key"]: replacement}
+
+        result = manager.cancel_text(
+            -100123,
+            "VISIONARIOS VIP",
+            "CANCELEN",
+            expected_message_id=target_message_id,
+            require_expected_message_id=True,
+        )
+
+        manager._close_session.assert_not_called()
+        self.assertIn("ya no está activa", result)
+
+    def test_failed_expert_cancel_retry_is_abandoned_if_signal_reaches_be(self):
+        session = self.make_session(
+            51,
+            initial=[{"pending": False, "be_done": True}],
+        )
+        session["expert_cancel_pending"] = True
+        manager = self.make_manager([session])
+
+        with patch("visionarios.log_event"):
+            self.assertTrue(manager._retry_expert_cancellation(session))
+
+        manager._close_session.assert_not_called()
+        manager._save.assert_called_once()
+        self.assertNotIn("expert_cancel_pending", session)
+
     def test_failed_cancel_is_persisted_and_retried(self):
         session = self.make_session(51)
         manager = self.make_manager([session])
