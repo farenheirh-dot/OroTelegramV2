@@ -13,7 +13,7 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 - Actualización cada 3 segundos mientras el seguimiento permanece activo.
 - Servicio foreground con reinicio solicitado al sistema si Android detiene el proceso.
 - Actualizaciones manuales desde GitHub Releases, con verificación SHA-256 e instalación confirmada por Android.
-- Dirección del Bridge y token guardados desde el diálogo de Configuración, fuera de la pantalla principal.
+- Dirección del Bridge y token guardados desde el diálogo de Configuración, fuera de la pantalla principal; puente local MT5 opcional, de solo lectura ([guía](bridge/README.md)).
 - Historial paginado de operaciones cerradas, con resultado monetario, pips, lotaje y tipo de cierre; incluye acumulados del día, semana (lunes a domingo) y mes según la hora local del PC. Al tocar el resultado se despliegan niveles de señal, patas ejecutadas y cronología registrada por el backend. La sincronización guarda una copia local para consultarlo sin conexión.
 - Ningún comando para enviar, modificar o cerrar operaciones.
 - Seguimiento visual por fases: SL/BE inicial, BE/TP protegido y piso dinámico de Crucero.
