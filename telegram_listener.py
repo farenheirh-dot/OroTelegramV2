@@ -21,6 +21,7 @@ import shutil
 import sqlite3
 import subprocess
 import threading
+import time
 import unicodedata
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -78,7 +79,7 @@ from group_rules import (
     rule_matches,
     save_group_rules,
 )
-from telegram_control import TelegramControlBot
+from telegram_control import CONTROL_POLL_STALE_SECONDS, TelegramControlBot
 from trade_history import TradeHistory, format_history_timestamp
 from diagnostics import log_event
 from visionarios import (
@@ -90,6 +91,7 @@ from visionarios import (
 
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2"
 CANCEL_CONFIRMATION_GRACE_SECONDS = 60.0
+LISTENER_HEALTH_INTERVAL_SECONDS = 30.0
 SESSION_FILE = APP_DIR / "telegram_user"
 MEDIA_DIR = APP_DIR / "media"
 UI_PREFERENCES_FILE = APP_DIR / "ui_preferences.json"
@@ -667,9 +669,11 @@ class TelegramMonitor:
         MEDIA_DIR.mkdir(parents=True, exist_ok=True)
         self.root = tk.Tk()
         self.root.title("OroTelegramV2 · Visionarios · Lector de señales")
-        self.root.geometry("1360x860")
-        self.root.minsize(1100, 700)
-        self.root.configure(bg="#10151b")
+        self.root.geometry("1260x820")
+        self.root.minsize(720, 560)
+        self.root.configure(bg="#080d0c")
+        self._layout_mode: str | None = None
+        self._layout_after = None
         self.theme_mode = self._load_theme_mode()
         self.screen_capture_enabled = self._load_screen_capture_preference()
         self.screen_capture_var = tk.BooleanVar(value=self.screen_capture_enabled)
@@ -681,6 +685,9 @@ class TelegramMonitor:
         self.dialogs: list = []
         self.selected_dialogs: list = []
         self.listener_active = False
+        self.listener_health_task = None
+        self.last_received_message_ids: dict[int, int | None] = {}
+        self.listener_health_errors: dict[int, str] = {}
         self.pending_code = False
         self.pending_password = False
         self.message_handlers: dict[int, object] = {}
@@ -742,6 +749,7 @@ class TelegramMonitor:
         self.control_bot = None
         self.control_task = None
         self.control_config = None
+        self.control_health_alert_marker = None
         self.copy_armed = False
         self.copy_armed_at = None
         self.trade_symbol_var = tk.StringVar(value="XAUUSD-VIP")
@@ -1251,435 +1259,861 @@ class TelegramMonitor:
             text="OCULTAR" if self.mobile_token_visible else "MOSTRAR",
         )
 
+    @staticmethod
+    def _read_app_version() -> str:
+        try:
+            text = (Path(__file__).resolve().parent / "VERSION").read_text(encoding="utf-8").strip()
+            if text:
+                return text
+        except OSError:
+            pass
+        return "1.56"
+
+    def _register_role(self, widget, role: str):
+        self._theme_roles[widget] = role
+        return widget
+
     def _build_ui(self) -> None:
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure("TCombobox", fieldbackground="#141f1c", background="#141f1c", foreground="#edf4ef")
+        style.configure(
+            "TCombobox", fieldbackground="#0b1211", background="#16221f",
+            foreground="#edf4ef", arrowcolor="#edf4ef",
+        )
         style.configure(
             "Treeview",
             background="#101817",
             fieldbackground="#101817",
             foreground="#edf4ef",
-            rowheight=26,
+            rowheight=28,
+            font=("Segoe UI", 9),
+        )
+        style.configure(
+            "Orders.Treeview",
+            background="#101817",
+            fieldbackground="#101817",
+            foreground="#edf4ef",
+            rowheight=30,
+            font=("Segoe UI", 9),
         )
         style.configure(
             "Treeview.Heading",
-            background="#141f1c",
-            foreground="#c7d4cd",
-            font=("Segoe UI", 9, "bold"),
+            background="#16221f",
+            foreground="#edf4ef",
+            font=("Segoe UI", 8, "bold"),
         )
         style.map(
             "Treeview",
-            background=[("selected", "#16382b")],
-            foreground=[("selected", "white")],
+            background=[("selected", "#153629")],
+            foreground=[("selected", "#edf4ef")],
+        )
+        style.map(
+            "Orders.Treeview",
+            background=[("selected", "#153629")],
+            foreground=[("selected", "#edf4ef")],
         )
 
-        header = tk.Frame(self.root, bg="#080d0c")
-        header.pack(fill="x", padx=18, pady=(10, 5))
-        tk.Label(
-            header, text="O", bg="#16382b", fg="#50dea0",
-            font=("Segoe UI", 13, "bold"), width=2, pady=2,
-        ).pack(side="left", padx=(0, 10))
-        brand = tk.Frame(header, bg="#080d0c")
+        # ---- Header ----
+        header = self._register_role(tk.Frame(self.root, bg="#080d0c"), "window")
+        header.pack(fill="x", padx=20, pady=(12, 8))
+
+        logo = self._register_role(
+            tk.Label(
+                header, text="O", bg="#153629", fg="#50dea0",
+                font=("Segoe UI", 15, "bold"), width=2, pady=3,
+            ),
+            "badge_green",
+        )
+        logo.pack(side="left", padx=(0, 12))
+
+        brand = self._register_role(tk.Frame(header, bg="#080d0c"), "window")
         brand.pack(side="left")
-        tk.Label(
-            brand, text="OroTelegram", bg="#080d0c", fg="#edf4ef",
-            font=("Segoe UI", 15, "bold"),
+        brand_top = self._register_role(tk.Frame(brand, bg="#080d0c"), "window")
+        brand_top.pack(anchor="w")
+        self._register_role(
+            tk.Label(
+                brand_top, text="OroTelegramV2", bg="#080d0c", fg="#edf4ef",
+                font=("Segoe UI", 16, "bold"),
+            ),
+            "window_text",
+        ).pack(side="left")
+        version_text = f"v{self._read_app_version()}"
+        self._register_role(
+            tk.Label(
+                brand_top, text=version_text, bg="#153629", fg="#50dea0",
+                font=("Segoe UI", 8, "bold"), padx=6, pady=1,
+            ),
+            "badge_green",
+        ).pack(side="left", padx=(8, 0), pady=(2, 0))
+        self._register_role(
+            tk.Label(
+                brand, text="VISIONARIOS · LECTOR DE SEÑALES Y CONTROL MT5",
+                bg="#080d0c", fg="#93a89e", font=("Segoe UI", 8, "bold"),
+            ),
+            "window_muted",
         ).pack(anchor="w")
-        tk.Label(
-            brand, text="LECTOR DE SEÑALES · CONTROL DE OPERACIONES",
-            bg="#080d0c", fg="#9aada4", font=("Segoe UI", 7, "bold"),
-        ).pack(anchor="w")
-        tk.Label(
-            header, text="SOLO MT5 DEMO", bg="#16382b", fg="#50dea0",
-            font=("Segoe UI", 8, "bold"), padx=9, pady=5,
+
+        self._register_role(
+            tk.Label(
+                header, text="● SOLO MT5 DEMO", bg="#153629", fg="#50dea0",
+                font=("Segoe UI", 8, "bold"), padx=11, pady=6,
+            ),
+            "badge_green",
         ).pack(side="right")
-        self.theme_button = tk.Button(
-            header, command=self._toggle_theme,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=9, pady=5,
-            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        self.theme_button = self._register_role(
+            tk.Button(
+                header, command=self._toggle_theme,
+                text="☀ MODO CLARO" if self.theme_mode == "dark" else "☾ MODO OSCURO",
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=11, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
         self.theme_button.pack(side="right", padx=(0, 8))
 
+        # ---- Unified 4-tab workspace ----
         style.configure(
             "Oro.TNotebook", background="#080d0c", borderwidth=0,
-            tabmargins=(0, 6, 0, 0),
+            tabmargins=(0, 4, 0, 0),
         )
         style.configure(
-            "Oro.TNotebook.Tab", background="#141f1c", foreground="#9aada4",
+            "Oro.TNotebook.Tab", background="#16221f", foreground="#93a89e",
             padding=(18, 9), font=("Segoe UI", 9, "bold"),
         )
         style.map(
             "Oro.TNotebook.Tab",
-            background=[("selected", "#16382b"), ("active", "#1a2923")],
+            background=[("selected", "#153629"), ("active", "#1e2f2a")],
             foreground=[("selected", "#50dea0"), ("active", "#edf4ef")],
         )
         self.workspace = ttk.Notebook(self.root, style="Oro.TNotebook")
-        self.workspace.pack(fill="both", expand=True, padx=18, pady=(0, 8))
-        self.summary_page = tk.Frame(self.workspace, bg="#080d0c")
-        self.orders_page = tk.Frame(self.workspace, bg="#080d0c")
-        self.telegram_page = tk.Frame(self.workspace, bg="#080d0c")
-        self.activity_page = tk.Frame(self.workspace, bg="#080d0c")
-        self.settings_page = tk.Frame(self.workspace, bg="#080d0c")
+        self.workspace.pack(fill="both", expand=True, padx=20, pady=(0, 10))
+        self.summary_page = self._register_role(tk.Frame(self.workspace, bg="#080d0c"), "window")
+        self.orders_page = self._register_role(tk.Frame(self.workspace, bg="#080d0c"), "window")
+        self.activity_page = self._register_role(tk.Frame(self.workspace, bg="#080d0c"), "window")
+        self.settings_page = self._register_role(tk.Frame(self.workspace, bg="#080d0c"), "window")
+        # Alias kept for compatibility with any existing references to telegram_page.
+        self.telegram_page = self.settings_page
         for page, title in (
             (self.summary_page, "RESUMEN"),
             (self.orders_page, "ÓRDENES"),
-            (self.telegram_page, "TELEGRAM"),
             (self.activity_page, "ACTIVIDAD"),
             (self.settings_page, "AJUSTES"),
         ):
             self.workspace.add(page, text=title)
 
-        warning = tk.Frame(
-            self.telegram_page, bg="#322c1b", highlightthickness=1,
-            highlightbackground="#4b4128",
+        # ---- AJUSTES (Telegram + Grupos arriba | Operación y control centro | APK abajo) ----
+        self.settings_page.grid_columnconfigure(0, weight=1)
+        self.settings_page.grid_rowconfigure(0, weight=1)
+        self.settings_canvas = self._register_role(
+            tk.Canvas(self.settings_page, bg="#080d0c", highlightthickness=0, bd=0),
+            "canvas",
         )
-        warning.pack(fill="x", padx=18, pady=(12, 6))
-        tk.Label(
-            warning,
-            text="Las señales se ejecutan sin comparar el precio actual con sus niveles. MT5 aún puede rechazar SL/TP inválidos.",
-            bg="#322c1b", fg="#e5bf69", font=("Segoe UI", 8),
-            anchor="w", padx=9, pady=4, wraplength=1000, justify="left",
-        ).pack(fill="x")
+        self.settings_scrollbar = ttk.Scrollbar(
+            self.settings_page, orient="vertical", command=self.settings_canvas.yview,
+        )
+        self.settings_canvas.configure(yscrollcommand=self.settings_scrollbar.set)
+        self.settings_canvas.grid(row=0, column=0, sticky="nsew")
+        self.settings_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.settings_body = self._register_role(tk.Frame(self.settings_canvas, bg="#080d0c"), "window")
+        self._settings_canvas_window = self.settings_canvas.create_window(
+            (0, 0), window=self.settings_body, anchor="nw",
+        )
+        self.settings_body.bind(
+            "<Configure>",
+            lambda _e: self.settings_canvas.configure(scrollregion=self.settings_canvas.bbox("all")),
+        )
+        self.settings_canvas.bind("<Configure>", self._on_settings_canvas_configure)
+        self.settings_canvas.bind("<Enter>", lambda _e: self._bind_settings_mousewheel(True))
+        self.settings_canvas.bind("<Leave>", lambda _e: self._bind_settings_mousewheel(False))
 
-        auth = tk.Frame(
-            self.telegram_page, bg="#101817", padx=12, pady=10,
-            highlightthickness=1, highlightbackground="#283a33",
+        # Keep existing warning banner as requested
+        warning = self._register_role(
+            tk.Frame(
+                self.settings_body, bg="#2f2818", highlightthickness=1,
+                highlightbackground="#514126",
+            ),
+            "warning",
+        )
+        warning.pack(fill="x", padx=4, pady=(12, 10))
+        self.warning_label = self._register_role(
+            tk.Label(
+                warning,
+                text="Las señales se ejecutan sin comparar el precio actual con sus niveles. MT5 aún puede rechazar SL/TP inválidos.",
+                bg="#2f2818", fg="#e5bf69", font=("Segoe UI", 8),
+                anchor="w", padx=12, pady=6, wraplength=1000, justify="left",
+            ),
+            "warning",
+        )
+        self.warning_label.pack(fill="x")
+
+        # QR login image (shown above top row only when requested)
+        self.qr_view = self._register_role(tk.Label(self.settings_body, bg="#080d0c"), "window")
+        self.qr_image_ref = None
+        self.qr_view.pack_forget()
+
+        # BLOQUE 1 (ARRIBA): Conexión Telegram + Grupos y lectura (compactos)
+        self.settings_top_row = self._register_role(tk.Frame(self.settings_body, bg="#080d0c"), "window")
+        self.settings_top_row.pack(fill="x", padx=4, pady=(0, 12))
+
+        auth = self._register_role(
+            tk.Frame(
+                self.settings_top_row, bg="#101817", padx=14, pady=12,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "panel",
         )
         self.auth_panel = auth
-        auth.pack(fill="x", padx=18, pady=(0, 7))
-        self.api_id = self._field(auth, "API ID", 0, width=15)
-        self.api_hash = self._field(auth, "API HASH", 1, width=38, show="•")
-        self.phone = self._field(auth, "Teléfono con prefijo (p. ej. +57...)", 2, width=22)
-        auth.grid_columnconfigure(0, weight=1)
-        auth.grid_columnconfigure(1, weight=2)
-        auth.grid_columnconfigure(2, weight=2)
-        self.auth_button = tk.Button(
-            auth, text="CONECTAR TELEGRAM", command=self.connect,
-            bg="#197a55", activebackground="#238f65", fg="white",
-            activeforeground="white", relief="flat", padx=9, pady=5,
-            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        auth_head = self._register_role(tk.Frame(auth, bg="#101817"), "panel")
+        auth_head.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self._register_role(
+            tk.Label(
+                auth_head, text="CONEXIÓN TELEGRAM", bg="#101817", fg="#edf4ef",
+                font=("Segoe UI", 9, "bold"),
+            ),
+            "panel_text",
+        ).pack(side="left")
+        self._register_role(
+            tk.Label(
+                auth_head, text="Credenciales cifradas en DPAPI", bg="#101817", fg="#6f847b",
+                font=("Segoe UI", 8),
+            ),
+            "dim",
+        ).pack(side="right")
+
+        auth_fields = self._register_role(tk.Frame(auth, bg="#101817"), "panel")
+        auth_fields.grid(row=1, column=0, columnspan=3, sticky="ew")
+        auth_fields.grid_columnconfigure(0, weight=2)
+        auth_fields.grid_columnconfigure(1, weight=4)
+        auth_fields.grid_columnconfigure(2, weight=3)
+        self.api_id = self._field(auth_fields, "API ID", 0, width=12)
+        self.api_hash = self._field(auth_fields, "API HASH", 1, width=26, show="•")
+        self.phone = self._field(auth_fields, "TELÉFONO (+57...)", 2, width=18, pad_right=0)
+        for field_widget in (self.api_id, self.api_hash, self.phone):
+            self._register_role(field_widget, "field")
+            self._register_role(field_widget.master, "panel")
+            for sibling in field_widget.master.winfo_children():
+                if sibling is not field_widget:
+                    self._register_role(sibling, "muted")
+
+        auth_actions = self._register_role(tk.Frame(auth, bg="#101817"), "panel")
+        auth_actions.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        self.save_template_button = self._register_role(
+            tk.Button(
+                auth_actions, text="GUARDAR PLANTILLA", command=self.save_login_template,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
-        self.auth_button.grid(row=0, column=6, rowspan=2, padx=(8, 0), sticky="nsew")
-        self.status = tk.Label(
-            auth, text="Desconectado", bg="#18212a", fg="#e0a34a",
-            anchor="w", font=("Segoe UI", 8),
+        self.save_template_button.pack(side="left")
+        self.qr_button = self._register_role(
+            tk.Button(
+                auth_actions, text="INICIAR CON QR", command=self.start_qr_login,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
-        self.status.grid(row=2, column=0, columnspan=7, sticky="ew", pady=(4, 0))
-        self.prompt = tk.Entry(
-            auth, bg="#111820", fg="#e8edf2", insertbackground="white",
-            relief="flat", font=("Segoe UI", 9),
+        self.qr_button.pack(side="left", padx=(6, 0))
+        self.auth_button = self._register_role(
+            tk.Button(
+                auth_actions, text="CONECTAR TELEGRAM", command=self.connect,
+                bg="#197a55", activebackground="#238f65", fg="#ffffff",
+                activeforeground="#ffffff", relief="flat", padx=13, pady=5,
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "green",
         )
-        self.prompt.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(4, 0), ipady=3)
-        self.prompt_button = tk.Button(
-            auth, text="ENVIAR CÓDIGO / CONTRASEÑA", command=self.submit_prompt,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8,
-            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        self.auth_button.pack(side="right")
+
+        self.status = self._register_role(
+            tk.Label(
+                auth, text="Desconectado", bg="#101817", fg="#e5bf69",
+                anchor="w", font=("Segoe UI", 8),
+            ),
+            "panel_text",
         )
-        self.prompt_button.grid(row=3, column=4, columnspan=3, padx=(6, 0), sticky="ew", pady=(4, 0))
-        self.resend_button = tk.Button(
-            auth, text="SOLICITAR CÓDIGO NUEVO", command=self.resend_code,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8,
-            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        self.status.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+
+        self.prompt = self._register_role(
+            tk.Entry(
+                auth, bg="#0b1211", fg="#edf4ef", insertbackground="#edf4ef",
+                relief="flat", font=("Segoe UI", 9),
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field",
         )
-        self.resend_button.grid(row=4, column=4, columnspan=2, sticky="ew", pady=(4, 0))
-        self.qr_button = tk.Button(
-            auth, text="INICIAR CON QR", command=self.start_qr_login,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8,
-            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        self.prompt.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0), ipady=4)
+        self.prompt_button = self._register_role(
+            tk.Button(
+                auth, text="ENVIAR CÓDIGO / CONTRASEÑA", command=self.submit_prompt,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
-        self.qr_button.grid(row=4, column=3, sticky="ew", padx=(5, 0), pady=(4, 0))
-        self.save_template_button = tk.Button(
-            auth, text="GUARDAR PLANTILLA", command=self.save_login_template,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8, pady=4,
-            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        self.prompt_button.grid(row=4, column=2, padx=(6, 0), sticky="ew", pady=(6, 0))
+        self.resend_button = self._register_role(
+            tk.Button(
+                auth, text="SOLICITAR CÓDIGO NUEVO", command=self.resend_code,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=4,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
-        self.save_template_button.grid(row=4, column=0, columnspan=3, sticky="ew", padx=(0, 5), pady=(4, 0))
+        self.resend_button.grid(row=5, column=0, columnspan=3, sticky="e", pady=(6, 0))
         self.prompt.grid_remove()
         self.prompt_button.grid_remove()
         self.resend_button.grid_remove()
 
-        self.qr_view = tk.Label(self.telegram_page, bg="#080d0c")
-        self.qr_image_ref = None
-        self.qr_view.pack_forget()
+        self._register_role(
+            tk.Label(
+                auth, text="El campo de código / 2FA solo aparece cuando Telegram lo solicita.",
+                bg="#101817", fg="#6f847b", anchor="w", font=("Segoe UI", 8),
+            ),
+            "dim",
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        auth.grid_columnconfigure(0, weight=1)
+        auth.grid_columnconfigure(1, weight=1)
+        auth.grid_columnconfigure(2, weight=1)
 
-        workspace = tk.Frame(self.telegram_page, bg="#080d0c")
-        workspace.pack(fill="both", expand=True, padx=18, pady=(0, 12))
-        workspace.grid_columnconfigure(0, weight=1)
-        workspace.grid_rowconfigure(0, weight=1)
-
-        group = tk.Frame(
-            workspace, bg="#101817", padx=12, pady=10,
-            highlightthickness=1, highlightbackground="#283a33",
+        # Grupos y lectura (panel compacto)
+        group = self._register_role(
+            tk.Frame(
+                self.settings_top_row, bg="#101817", padx=14, pady=12,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "panel",
         )
-        group.grid(row=0, column=0, sticky="nsew")
-        tk.Label(
-            group, text="GRUPOS Y LECTURA",
-            bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
-        ).grid(row=0, column=0, columnspan=3, sticky="w")
-        tk.Label(
-            group, text="Ctrl / Shift para seleccionar varios",
-            bg="#101817", fg="#9aada4", font=("Segoe UI", 7),
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(1, 4))
-        self.group_listbox = tk.Listbox(
-            group, selectmode=tk.EXTENDED, height=4, exportselection=False,
-            bg="#080d0c", fg="#edf4ef", selectbackground="#16382b",
-            relief="flat", activestyle="none", font=("Segoe UI", 8),
-            highlightthickness=1, highlightbackground="#303943",
+        self.group_panel = group
+        group.grid_columnconfigure(0, weight=1)
+        group.grid_rowconfigure(1, weight=1)
+        group_head = self._register_role(tk.Frame(group, bg="#101817"), "panel")
+        group_head.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+        self._register_role(
+            tk.Label(
+                group_head, text="GRUPOS Y LECTURA",
+                bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
+            ),
+            "panel_text",
+        ).pack(side="left")
+        self._register_role(
+            tk.Label(
+                group_head, text="Ctrl / Shift para varios",
+                bg="#101817", fg="#93a89e", font=("Segoe UI", 8),
+            ),
+            "muted",
+        ).pack(side="right")
+        self.group_listbox = self._register_role(
+            tk.Listbox(
+                group, selectmode=tk.EXTENDED, height=4, exportselection=False,
+                bg="#0b1211", fg="#edf4ef", selectbackground="#153629",
+                selectforeground="#50dea0", relief="flat", activestyle="none",
+                font=("Segoe UI", 9), highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field",
         )
-        self.group_listbox.grid(row=2, column=0, sticky="nsew")
+        self.group_listbox.grid(row=1, column=0, sticky="nsew")
         group_scrollbar = ttk.Scrollbar(
             group, orient="vertical", command=self.group_listbox.yview,
         )
-        group_scrollbar.grid(row=2, column=1, sticky="ns")
+        group_scrollbar.grid(row=1, column=1, sticky="ns")
         self.group_listbox.configure(yscrollcommand=group_scrollbar.set, state="disabled")
-        self.listen_button = tk.Button(
-            group, text="INICIAR LECTURA", command=self.toggle_listener,
-            state="disabled", bg="#197a55", activebackground="#238f65",
-            fg="white", activeforeground="white", relief="flat",
-            padx=9, pady=5, font=("Segoe UI", 8, "bold"), cursor="hand2",
-        )
-        self.listen_button.grid(row=2, column=2, padx=(8, 0), sticky="ns")
-        self.group_modes_button = tk.Button(
-            group, text="CONFIGURAR GRUPOS: OPERABLE / SOLO LECTURA",
-            command=self.configure_group_modes, state="disabled",
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=9, pady=4,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
-        )
-        self.group_modes_button.grid(
-            row=3, column=0, columnspan=3, sticky="ew", pady=(6, 0),
-        )
-        group.grid_columnconfigure(0, weight=1)
-
-        controls_card = tk.Frame(
-            self.settings_page, bg="#101817", padx=14, pady=12,
-            highlightthickness=1, highlightbackground="#283a33",
-        )
-        controls_card.pack(fill="both", expand=True, padx=18, pady=12)
-        tk.Label(
-            controls_card, text="OPERACIÓN Y CONTROL REMOTO",
-            bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w", pady=(0, 5))
-        controls = tk.Frame(controls_card, bg="#101817")
-        controls.pack(fill="x")
-        tk.Label(
-            controls, text="DEMO", bg="#16382b", fg="#50dea0",
-            font=("Segoe UI", 7, "bold"), padx=6, pady=3,
-        ).pack(side="left", padx=(0, 7))
-        tk.Label(controls, text="PAR", bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7, "bold")).pack(side="left", padx=(0, 3))
-        self.trade_symbol_entry = tk.Entry(
-            controls, textvariable=self.trade_symbol_var, width=12,
-            bg="#080d0c", fg="#edf4ef", insertbackground="white",
-            relief="flat", justify="center", font=("Segoe UI", 8),
-        )
-        self.trade_symbol_entry.pack(side="left", ipady=3)
-        tk.Label(controls, text="LOTE", bg="#18212a", fg="#9aa6b2", font=("Segoe UI", 7, "bold")).pack(side="left", padx=(7, 3))
-        self.trade_volume_entry = tk.Entry(
-            controls, textvariable=self.trade_volume_var, width=5,
-            bg="#080d0c", fg="#edf4ef", insertbackground="white",
-            relief="flat", justify="center", font=("Segoe UI", 8),
-        )
-        self.trade_volume_entry.pack(side="left", ipady=3)
-        self.trade_button = tk.Button(
-            controls, text="ARMAR COPIA", command=self.toggle_copy,
-            bg="#197a55", activebackground="#238f65", fg="white",
-            activeforeground="white", relief="flat", padx=7, pady=4,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
-        )
-        self.trade_button.pack(side="left", padx=(7, 0))
-        self.trade_status = tk.Label(
-            controls_card,
-            text=self.trade_executor.active_summary() if self.trade_executor else "MT5 no disponible",
-            bg="#101817", fg="#e5bf69", anchor="w",
-            font=("Segoe UI", 8), wraplength=430, justify="left",
-        )
-        self.trade_status.pack(fill="x", pady=(4, 5))
-        cruise_controls = tk.Frame(controls_card, bg="#101817")
-        cruise_controls.pack(fill="x", pady=(0, 4))
-        self.visionarios_cruise_toggle = tk.Checkbutton(
-            cruise_controls, text=self._visionarios_cruise_label(
-                bool(self.visionarios_cruise_var.get()),
+        self.listen_button = self._register_role(
+            tk.Button(
+                group, text="INICIAR\nLECTURA", command=self.toggle_listener,
+                state="disabled", bg="#197a55", activebackground="#238f65",
+                fg="#ffffff", activeforeground="#ffffff", relief="flat",
+                padx=12, pady=6, font=("Segoe UI", 8, "bold"), cursor="hand2",
             ),
-            variable=self.visionarios_cruise_var,
-            command=self._toggle_visionarios_cruise,
-            bg="#101817", fg="#c7d4cd", activebackground="#101817",
-            activeforeground="#edf4ef", selectcolor="#080d0c",
-            font=("Segoe UI", 7, "bold"), cursor="hand2", relief="flat",
-            state="normal" if self.visionarios_manager else "disabled",
+            "green",
         )
-        self.visionarios_cruise_toggle.pack(side="left", anchor="w")
-        entry_pips_controls = tk.Frame(controls_card, bg="#101817")
-        entry_pips_controls.pack(fill="x", pady=(1, 5))
-        tk.Label(
-            entry_pips_controls, text="MÁX. PIPS ENTRADA INMEDIATA",
-            bg="#101817", fg="#9aada4", font=("Segoe UI", 7, "bold"),
-        ).pack(side="left", padx=(2, 6))
-        self.max_immediate_entry_pips_spinbox = tk.Spinbox(
-            entry_pips_controls, from_=0, to=15, increment=0.1,
-            textvariable=self.max_immediate_entry_pips_var,
-            format="%.1f", width=5, justify="center",
-            bg="#080d0c", fg="#edf4ef", insertbackground="white",
-            buttonbackground="#344454", relief="flat",
-            font=("Segoe UI", 8),
-            state="normal" if self.visionarios_manager else "disabled",
+        self.listen_button.grid(row=1, column=2, padx=(8, 0), sticky="ns")
+        self.group_modes_button = self._register_role(
+            tk.Button(
+                group, text="CONFIGURAR MODO: OPERABLE / SOLO LECTURA",
+                command=self.configure_group_modes, state="disabled",
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
-        self.max_immediate_entry_pips_spinbox.pack(side="left", ipady=2)
-        self.max_immediate_entry_pips_button = tk.Button(
-            entry_pips_controls, text="APLICAR",
-            command=self._save_max_immediate_entry_pips,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8, pady=3,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
-            state="normal" if self.visionarios_manager else "disabled",
-        )
-        self.max_immediate_entry_pips_button.pack(side="left", padx=(5, 0))
-        pending_expiration_controls = tk.Frame(controls_card, bg="#101817")
-        pending_expiration_controls.pack(fill="x", pady=(1, 5))
-        tk.Label(
-            pending_expiration_controls, text="MÁX. PIPS CADUCIDAD PENDIENTE",
-            bg="#101817", fg="#9aada4", font=("Segoe UI", 7, "bold"),
-        ).pack(side="left", padx=(2, 6))
-        self.pending_expiration_pips_spinbox = tk.Spinbox(
-            pending_expiration_controls, from_=0, to=1000, increment=0.1,
-            textvariable=self.pending_expiration_pips_var,
-            format="%.1f", width=6, justify="center",
-            bg="#080d0c", fg="#edf4ef", insertbackground="white",
-            buttonbackground="#344454", relief="flat",
-            font=("Segoe UI", 8),
-            state="normal" if self.visionarios_manager else "disabled",
-        )
-        self.pending_expiration_pips_spinbox.pack(side="left", ipady=2)
-        self.pending_expiration_pips_button = tk.Button(
-            pending_expiration_controls, text="APLICAR",
-            command=self._save_pending_expiration_pips,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8, pady=3,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
-            state="normal" if self.visionarios_manager else "disabled",
-        )
-        self.pending_expiration_pips_button.pack(side="left", padx=(5, 0))
-        mode_controls = tk.Frame(controls_card, bg="#101817")
-        mode_controls.pack(fill="x", pady=(0, 5))
-        self.scheduled_signals_button = tk.Button(
-            mode_controls, text="ENTRADAS PENDIENTES MT5",
-            command=self.show_scheduled_signals,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8, pady=4,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
-            state="normal" if self.trade_executor else "disabled",
-        )
-        self.scheduled_signals_button.pack(side="left", padx=(8, 0))
-        self.screen_capture_toggle = tk.Checkbutton(
-            mode_controls, text="CAPTURAR ESCRITORIO AL LLEGAR MENSAJES",
-            variable=self.screen_capture_var, command=self._toggle_screen_capture,
-            bg="#101817", fg="#c7d4cd", activebackground="#101817",
-            activeforeground="#edf4ef", selectcolor="#080d0c",
-            font=("Segoe UI", 7), cursor="hand2", relief="flat",
-        )
-        self.screen_capture_toggle.pack(side="left", padx=(10, 2))
-        tk.Frame(controls_card, bg="#283a33", height=1).pack(fill="x", pady=(0, 5))
-        remote_controls = tk.Frame(controls_card, bg="#101817")
-        remote_controls.pack(fill="x")
-        self.control_token_entry = tk.Entry(
-            remote_controls, width=19, show="•", bg="#080d0c", fg="#edf4ef",
-            insertbackground="white", relief="flat", font=("Segoe UI", 8),
-        )
-        self.control_token_entry.pack(side="left", padx=(0, 5), ipady=3)
-        self.control_bot_button = tk.Button(
-            remote_controls, text="VINCULAR BOT", command=self.toggle_control_bot,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=7, pady=4,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
-        )
-        self.control_bot_button.pack(side="left")
-        self.control_status = tk.Label(
-            controls_card, text="Control remoto desconectado.",
-            bg="#18212a", fg="#9aa6b2", anchor="w",
-            font=("Segoe UI", 7), wraplength=430, justify="left",
-        )
-        self.control_status.pack(fill="x", pady=(4, 0))
+        self.group_modes_button.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
 
-        tk.Frame(controls_card, bg="#303943", height=1).pack(fill="x", pady=(6, 5))
-        tk.Label(
-            controls_card, text="CONEXIÓN APK · SOLO LECTURA",
-            bg="#101817", fg="#edf4ef", font=("Segoe UI", 8, "bold"),
+        # BLOQUE 2 (CENTRO): Operación y control
+        controls_card = self._register_role(
+            tk.Frame(
+                self.settings_body, bg="#101817", padx=16, pady=14,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "panel",
+        )
+        self.controls_card = controls_card
+        controls_card.pack(fill="x", padx=4, pady=(0, 12))
+
+        ops_head = self._register_role(tk.Frame(controls_card, bg="#101817"), "panel")
+        ops_head.pack(fill="x", pady=(0, 10))
+        ops_title_box = self._register_role(tk.Frame(ops_head, bg="#101817"), "panel")
+        ops_title_box.pack(side="left")
+        self._register_role(
+            tk.Label(
+                ops_title_box, text="OPERACIÓN Y CONTROL",
+                bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
+            ),
+            "panel_text",
+        ).pack(side="left")
+        self._register_role(
+            tk.Label(
+                ops_title_box, text="DEMO", bg="#153629", fg="#50dea0",
+                font=("Segoe UI", 8, "bold"), padx=7, pady=1,
+            ),
+            "badge_green",
+        ).pack(side="left", padx=(8, 0))
+        self.trade_status = self._register_role(
+            tk.Label(
+                controls_card,
+                text=self.trade_executor.active_summary() if self.trade_executor else "MT5 no disponible",
+                bg="#101817", fg="#e5bf69", anchor="w",
+                font=("Segoe UI", 8), wraplength=900, justify="left",
+            ),
+            "panel_text",
+        )
+        self.trade_status.pack(fill="x", pady=(0, 10))
+
+        self.mt5_row = self._register_role(tk.Frame(controls_card, bg="#101817"), "panel")
+        self.mt5_row.pack(fill="x")
+        sym_box = self._register_role(tk.Frame(self.mt5_row, bg="#101817"), "panel")
+        self._register_role(
+            tk.Label(
+                sym_box, text="SÍMBOLO MT5", bg="#101817", fg="#93a89e",
+                font=("Segoe UI", 8, "bold"),
+            ),
+            "muted",
+        ).pack(anchor="w", pady=(0, 3))
+        self.trade_symbol_entry = self._register_role(
+            tk.Entry(
+                sym_box, textvariable=self.trade_symbol_var, width=14,
+                bg="#0b1211", fg="#edf4ef", insertbackground="#edf4ef",
+                relief="flat", justify="center", font=("Segoe UI", 9, "bold"),
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field",
+        )
+        self.trade_symbol_entry.pack(fill="x", ipady=4)
+
+        vol_box = self._register_role(tk.Frame(self.mt5_row, bg="#101817"), "panel")
+        self._register_role(
+            tk.Label(
+                vol_box, text="LOTE POR ORDEN", bg="#101817", fg="#93a89e",
+                font=("Segoe UI", 8, "bold"),
+            ),
+            "muted",
+        ).pack(anchor="w", pady=(0, 3))
+        self.trade_volume_entry = self._register_role(
+            tk.Entry(
+                vol_box, textvariable=self.trade_volume_var, width=8,
+                bg="#0b1211", fg="#edf4ef", insertbackground="#edf4ef",
+                relief="flat", justify="center", font=("Segoe UI", 9, "bold"),
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field",
+        )
+        self.trade_volume_entry.pack(fill="x", ipady=4)
+
+        self.trade_button = self._register_role(
+            tk.Button(
+                self.mt5_row, text="ARMAR COPIA DEMO", command=self.toggle_copy,
+                bg="#197a55", activebackground="#238f65", fg="#ffffff",
+                activeforeground="#ffffff", relief="flat", padx=14, pady=6,
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "green",
+        )
+        self.scheduled_signals_button = self._register_role(
+            tk.Button(
+                self.mt5_row, text="ENTRADAS PENDIENTES MT5",
+                command=self.show_scheduled_signals,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=12, pady=6,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+                state="normal" if self.trade_executor else "disabled",
+            ),
+            "button",
+        )
+        self.screen_capture_toggle = self._register_role(
+            tk.Checkbutton(
+                self.mt5_row, text="Capturar escritorio al recibir mensajes",
+                variable=self.screen_capture_var, command=self._toggle_screen_capture,
+                bg="#101817", fg="#93a89e", activebackground="#101817",
+                activeforeground="#edf4ef", selectcolor="#0b1211",
+                font=("Segoe UI", 8), cursor="hand2", relief="flat",
+            ),
+            "muted_check",
+        )
+        self._mt5_cells = (
+            sym_box, vol_box, self.trade_button,
+            self.scheduled_signals_button, self.screen_capture_toggle,
+        )
+
+        self._register_role(tk.Frame(controls_card, bg="#1a2924", height=1), "divider").pack(fill="x", pady=12)
+
+        # Reglas Visionarios V2 en 3 tarjetas compactas (reflow automático)
+        self.rules_row = self._register_role(tk.Frame(controls_card, bg="#101817"), "panel")
+        self.rules_row.pack(fill="x")
+
+        cruise_box = self._register_role(
+            tk.Frame(
+                self.rules_row, bg="#0b1211", padx=12, pady=8,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field_card",
+        )
+        self.visionarios_cruise_toggle = self._register_role(
+            tk.Checkbutton(
+                cruise_box, text=self._visionarios_cruise_label(
+                    bool(self.visionarios_cruise_var.get()),
+                ),
+                variable=self.visionarios_cruise_var,
+                command=self._toggle_visionarios_cruise,
+                bg="#0b1211", fg="#edf4ef", activebackground="#0b1211",
+                activeforeground="#50dea0", selectcolor="#101817",
+                font=("Segoe UI", 8, "bold"), cursor="hand2", relief="flat",
+                anchor="w", state="normal" if self.visionarios_manager else "disabled",
+            ),
+            "field_check",
+        )
+        self.visionarios_cruise_toggle.pack(anchor="w", fill="x")
+        self._register_role(
+            tk.Label(
+                cruise_box, text="Piso +90 y ATR(14) M5 en +100 pips",
+                bg="#0b1211", fg="#6f847b", font=("Segoe UI", 8), anchor="w",
+            ),
+            "field_dim",
+        ).pack(anchor="w", padx=(20, 0))
+
+        entry_box = self._register_role(
+            tk.Frame(
+                self.rules_row, bg="#0b1211", padx=12, pady=8,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field_card",
+        )
+        entry_info = self._register_role(tk.Frame(entry_box, bg="#0b1211"), "field_card")
+        entry_info.pack(side="left", fill="x", expand=True)
+        self._register_role(
+            tk.Label(
+                entry_info, text="MÁX. PIPS ENTRADA INMEDIATA",
+                bg="#0b1211", fg="#93a89e", font=("Segoe UI", 8, "bold"), anchor="w",
+            ),
+            "field_muted",
         ).pack(anchor="w")
-        mobile_url_row = tk.Frame(controls_card, bg="#101817")
-        mobile_url_row.pack(fill="x", pady=(3, 2))
-        self.mobile_url_entry = tk.Entry(
-            mobile_url_row, bg="#080d0c", fg="#edf4ef", relief="flat",
-            font=("Segoe UI", 7), state="readonly",
+        self._register_role(
+            tk.Label(
+                entry_info, text="Rango 0.0 – 15.0 pips",
+                bg="#0b1211", fg="#6f847b", font=("Segoe UI", 8), anchor="w",
+            ),
+            "field_dim",
+        ).pack(anchor="w")
+        self.max_immediate_entry_pips_button = self._register_role(
+            tk.Button(
+                entry_box, text="APLICAR",
+                command=self._save_max_immediate_entry_pips,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=4,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+                state="normal" if self.visionarios_manager else "disabled",
+            ),
+            "button",
         )
-        self.mobile_url_entry.pack(side="left", fill="x", expand=True, ipady=3)
-        tk.Button(
-            mobile_url_row, text="COPIAR", command=lambda: self._copy_mobile_value(self.mobile_url),
-            bg="#344454", activebackground="#405363", fg="white", relief="flat",
-            padx=6, font=("Segoe UI", 7, "bold"), cursor="hand2",
-        ).pack(side="left", padx=(5, 0))
-        mobile_token_row = tk.Frame(controls_card, bg="#101817")
-        mobile_token_row.pack(fill="x", pady=(0, 2))
-        self.mobile_token_entry = tk.Entry(
-            mobile_token_row, bg="#080d0c", fg="#edf4ef", relief="flat",
-            font=("Segoe UI", 7), show="•", state="readonly",
+        self.max_immediate_entry_pips_button.pack(side="right", padx=(6, 0))
+        self.max_immediate_entry_pips_spinbox = self._register_role(
+            tk.Spinbox(
+                entry_box, from_=0, to=15, increment=0.1,
+                textvariable=self.max_immediate_entry_pips_var,
+                format="%.1f", width=6, justify="center",
+                bg="#101817", fg="#edf4ef", insertbackground="#edf4ef",
+                buttonbackground="#16221f", relief="flat",
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 9, "bold"),
+                state="normal" if self.visionarios_manager else "disabled",
+            ),
+            "panel_input",
         )
-        self.mobile_token_entry.pack(side="left", fill="x", expand=True, ipady=3)
-        tk.Button(
-            mobile_token_row, text="COPIAR TOKEN", command=lambda: self._copy_mobile_value(self.mobile_token),
-            bg="#344454", activebackground="#405363", fg="white", relief="flat",
-            padx=6, font=("Segoe UI", 7, "bold"), cursor="hand2",
-        ).pack(side="left", padx=(5, 0))
-        self.mobile_token_visibility_button = tk.Button(
-            mobile_token_row, text="MOSTRAR", command=self._toggle_mobile_token_visibility,
-            bg="#344454", activebackground="#405363", fg="white", relief="flat",
-            padx=6, font=("Segoe UI", 7, "bold"), cursor="hand2",
-        )
-        self.mobile_token_visibility_button.pack(side="left", padx=(4, 0))
-        self.mobile_status_label = tk.Label(
-            controls_card, text=self.mobile_bridge_status, bg="#101817", fg="#9aada4",
-            anchor="w", font=("Segoe UI", 7), wraplength=430, justify="left",
-        )
-        self.mobile_status_label.pack(fill="x", pady=(2, 0))
-        tk.Button(
-            controls_card, text="CONFIGURAR ENLACE AUTOMÁTICO",
-            command=self._configure_mobile_worker,
-            bg="#344454", activebackground="#405363", fg="white",
-            relief="flat", padx=8, pady=5, font=("Segoe UI", 7, "bold"),
-            cursor="hand2",
-        ).pack(anchor="w", pady=(5, 0))
+        self.max_immediate_entry_pips_spinbox.pack(side="right", ipady=3)
 
-        self.activity_page.grid_columnconfigure(0, weight=3, uniform="activity")
-        self.activity_page.grid_columnconfigure(1, weight=2, uniform="activity")
-        self.activity_page.grid_rowconfigure(0, weight=1)
-        activity = tk.Frame(
-            self.activity_page, bg="#101817", padx=12, pady=10,
-            highlightthickness=1, highlightbackground="#283a33",
+        exp_box = self._register_role(
+            tk.Frame(
+                self.rules_row, bg="#0b1211", padx=12, pady=8,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field_card",
+        )
+        exp_info = self._register_role(tk.Frame(exp_box, bg="#0b1211"), "field_card")
+        exp_info.pack(side="left", fill="x", expand=True)
+        self._register_role(
+            tk.Label(
+                exp_info, text="MÁX. PIPS CADUCIDAD PENDIENTE",
+                bg="#0b1211", fg="#93a89e", font=("Segoe UI", 8, "bold"), anchor="w",
+            ),
+            "field_muted",
+        ).pack(anchor="w")
+        self._register_role(
+            tk.Label(
+                exp_info, text="Alejamiento en pips (def. 40.0)",
+                bg="#0b1211", fg="#6f847b", font=("Segoe UI", 8), anchor="w",
+            ),
+            "field_dim",
+        ).pack(anchor="w")
+        self.pending_expiration_pips_button = self._register_role(
+            tk.Button(
+                exp_box, text="APLICAR",
+                command=self._save_pending_expiration_pips,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=4,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+                state="normal" if self.visionarios_manager else "disabled",
+            ),
+            "button",
+        )
+        self.pending_expiration_pips_button.pack(side="right", padx=(6, 0))
+        self.pending_expiration_pips_spinbox = self._register_role(
+            tk.Spinbox(
+                exp_box, from_=0, to=1000, increment=0.1,
+                textvariable=self.pending_expiration_pips_var,
+                format="%.1f", width=6, justify="center",
+                bg="#101817", fg="#edf4ef", insertbackground="#edf4ef",
+                buttonbackground="#16221f", relief="flat",
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 9, "bold"),
+                state="normal" if self.visionarios_manager else "disabled",
+            ),
+            "panel_input",
+        )
+        self.pending_expiration_pips_spinbox.pack(side="right", ipady=3)
+        self._rule_boxes = (cruise_box, entry_box, exp_box)
+
+        self._register_role(tk.Frame(controls_card, bg="#1a2924", height=1), "divider").pack(fill="x", pady=12)
+
+        # Bot de control remoto en Telegram
+        self.remote_row = self._register_role(tk.Frame(controls_card, bg="#101817"), "panel")
+        self.remote_row.pack(fill="x")
+        remote_info = self._register_role(tk.Frame(self.remote_row, bg="#101817"), "panel")
+        self._register_role(
+            tk.Label(
+                remote_info, text="BOT REMOTO TELEGRAM", bg="#101817", fg="#edf4ef",
+                font=("Segoe UI", 8, "bold"), anchor="w",
+            ),
+            "panel_text",
+        ).pack(anchor="w")
+        self._register_role(
+            tk.Label(
+                remote_info, text="Control privado y tarjetas en vivo",
+                bg="#101817", fg="#6f847b", font=("Segoe UI", 8), anchor="w",
+            ),
+            "dim",
+        ).pack(anchor="w")
+        self.control_token_entry = self._register_role(
+            tk.Entry(
+                self.remote_row, width=26, show="•", bg="#0b1211", fg="#edf4ef",
+                insertbackground="#edf4ef", relief="flat", font=("Segoe UI", 9),
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field",
+        )
+        self.control_bot_button = self._register_role(
+            tk.Button(
+                self.remote_row, text="VINCULAR BOT", command=self.toggle_control_bot,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=12, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
+        )
+        self.control_status = self._register_role(
+            tk.Label(
+                controls_card, text="Control remoto desconectado.",
+                bg="#101817", fg="#93a89e", anchor="w",
+                font=("Segoe UI", 8), wraplength=900, justify="left",
+            ),
+            "muted",
+        )
+        self.control_status.pack(fill="x", pady=(6, 0))
+        self._remote_cells = (remote_info, self.control_token_entry, self.control_bot_button)
+
+        # BLOQUE 3 (ABAJO): Conexión APK · solo lectura
+        apk_card = self._register_role(
+            tk.Frame(
+                self.settings_body, bg="#101817", padx=16, pady=14,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "panel",
+        )
+        self.apk_card = apk_card
+        apk_card.pack(fill="x", padx=4, pady=(0, 14))
+        apk_head = self._register_role(tk.Frame(apk_card, bg="#101817"), "panel")
+        apk_head.pack(fill="x", pady=(0, 10))
+        self._register_role(
+            tk.Label(
+                apk_head, text="CONEXIÓN APK · SOLO LECTURA",
+                bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
+            ),
+            "panel_text",
+        ).pack(side="left")
+        self._register_role(
+            tk.Button(
+                apk_head, text="CONFIGURAR ENLACE AUTOMÁTICO",
+                command=self._configure_mobile_worker,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=12, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
+        ).pack(side="right")
+
+        self.apk_fields_row = self._register_role(tk.Frame(apk_card, bg="#101817"), "panel")
+        self.apk_fields_row.pack(fill="x")
+
+        url_box = self._register_role(tk.Frame(self.apk_fields_row, bg="#101817"), "panel")
+        self._register_role(
+            tk.Label(
+                url_box, text="URL ESTABLE DEL WORKER (OROTRADEWIDGET)",
+                bg="#101817", fg="#93a89e", font=("Segoe UI", 8, "bold"), anchor="w",
+            ),
+            "muted",
+        ).pack(anchor="w", pady=(0, 3))
+        mobile_url_row = self._register_role(tk.Frame(url_box, bg="#101817"), "panel")
+        mobile_url_row.pack(fill="x")
+        self.mobile_url_entry = self._register_role(
+            tk.Entry(
+                mobile_url_row, bg="#0b1211", fg="#edf4ef", relief="flat",
+                font=("Segoe UI", 9), state="readonly",
+                readonlybackground="#0b1211",
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field_readonly",
+        )
+        self.mobile_url_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self._register_role(
+            tk.Button(
+                mobile_url_row, text="COPIAR", command=lambda: self._copy_mobile_value(self.mobile_url),
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=4,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
+        ).pack(side="left", padx=(6, 0))
+
+        token_box = self._register_role(tk.Frame(self.apk_fields_row, bg="#101817"), "panel")
+        self._register_role(
+            tk.Label(
+                token_box, text="TOKEN DE ACCESO (MOBILE_API_TOKEN)",
+                bg="#101817", fg="#93a89e", font=("Segoe UI", 8, "bold"), anchor="w",
+            ),
+            "muted",
+        ).pack(anchor="w", pady=(0, 3))
+        mobile_token_row = self._register_role(tk.Frame(token_box, bg="#101817"), "panel")
+        mobile_token_row.pack(fill="x")
+        self.mobile_token_entry = self._register_role(
+            tk.Entry(
+                mobile_token_row, bg="#0b1211", fg="#edf4ef", relief="flat",
+                font=("Segoe UI", 9), show="•", state="readonly",
+                readonlybackground="#0b1211",
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field_readonly",
+        )
+        self.mobile_token_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.mobile_token_visibility_button = self._register_role(
+            tk.Button(
+                mobile_token_row, text="MOSTRAR", command=self._toggle_mobile_token_visibility,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=9, pady=4,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
+        )
+        self.mobile_token_visibility_button.pack(side="left", padx=(6, 0))
+        self._register_role(
+            tk.Button(
+                mobile_token_row, text="COPIAR TOKEN", command=lambda: self._copy_mobile_value(self.mobile_token),
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=4,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
+        ).pack(side="left", padx=(6, 0))
+        self._apk_boxes = (url_box, token_box)
+
+        self.mobile_status_label = self._register_role(
+            tk.Label(
+                apk_card, text=self.mobile_bridge_status, bg="#101817", fg="#93a89e",
+                anchor="w", font=("Segoe UI", 8), wraplength=900, justify="left",
+            ),
+            "muted",
+        )
+        self.mobile_status_label.pack(fill="x", pady=(8, 0))
+        self._register_role(
+            tk.Label(
+                apk_card,
+                text="Al reiniciar OroTelegramV2 se publica automáticamente la nueva URL temporal de Cloudflare en el Worker.",
+                bg="#101817", fg="#6f847b", anchor="w", font=("Segoe UI", 8),
+            ),
+            "dim",
+        ).pack(anchor="w", pady=(2, 0))
+
+        # ---- ACTIVIDAD ----
+        activity = self._register_role(
+            tk.Frame(
+                self.activity_page, bg="#101817", padx=14, pady=12,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "panel",
         )
         self.activity = activity
-        activity.grid(row=0, column=0, sticky="nsew", padx=(18, 8), pady=12)
-        activity_header = tk.Frame(activity, bg="#101817")
+        activity_header = self._register_role(tk.Frame(activity, bg="#101817"), "panel")
         activity_header.pack(fill="x", pady=(0, 6))
-        tk.Label(
-            activity_header, text="ACTIVIDAD RECIENTE",
-            bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
+        self._register_role(
+            tk.Label(
+                activity_header, text="ACTIVIDAD RECIENTE",
+                bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
+            ),
+            "panel_text",
         ).pack(side="left")
         self.activity_filter_var = tk.StringVar(value="Todos")
-        self.activity_filter = tk.Button(
-            activity_header, text="Todos  ▾", command=self._show_activity_filter_menu,
-            bg="#080d0c", activebackground="#141f1c", fg="#c7d4cd",
-            activeforeground="#edf4ef", relief="flat", padx=10, pady=5,
-            font=("Segoe UI", 8), cursor="hand2",
+        self.activity_filter = self._register_role(
+            tk.Button(
+                activity_header, text="Todos  ▾", command=self._show_activity_filter_menu,
+                bg="#0b1211", activebackground="#16221f", fg="#93a89e",
+                activeforeground="#edf4ef", relief="flat", padx=10, pady=4,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
-        self._theme_roles[self.activity_filter] = "button"
         self.activity_filter.pack(side="right")
         self.activity_filter_menu = tk.Menu(
             self.root, tearoff=0, bg="#101817", fg="#edf4ef",
-            activebackground="#16382b", activeforeground="#edf4ef",
+            activebackground="#153629", activeforeground="#edf4ef",
             relief="flat", borderwidth=1,
         )
         self.activity_filter_options = (
@@ -1691,34 +2125,36 @@ class TelegramMonitor:
                 label=option,
                 command=lambda value=option: self._set_activity_filter(value),
             )
-        tk.Label(
-            activity, text="Filtra por configuración · el punto indica el estado",
-            bg="#101817", fg="#9aada4", font=("Segoe UI", 7),
-        ).pack(anchor="w", pady=(0, 5))
-        activity_log = tk.Frame(activity, bg="#080d0c")
-        activity_log.pack(fill="both", expand=True, pady=(0, 6))
-        activity_style = ttk.Style()
-        activity_style.configure(
+        self._register_role(
+            tk.Label(
+                activity, text="Filtra por configuración · el punto indica el estado",
+                bg="#101817", fg="#93a89e", font=("Segoe UI", 8),
+            ),
+            "muted",
+        ).pack(anchor="w", pady=(0, 6))
+        activity_log = self._register_role(tk.Frame(activity, bg="#0b1211"), "field")
+        activity_log.pack(fill="both", expand=True, pady=(0, 8))
+        style.configure(
             "Activity.Treeview",
-            background="#080d0c", fieldbackground="#080d0c",
+            background="#0b1211", fieldbackground="#0b1211",
             foreground="#edf4ef", rowheight=30, font=("Segoe UI", 9),
         )
-        activity_style.map(
+        style.map(
             "Activity.Treeview",
-            background=[("selected", "#16382b")],
+            background=[("selected", "#153629")],
             foreground=[("selected", "#edf4ef")],
         )
         self.log = ttk.Treeview(
             activity_log, style="Activity.Treeview", show="tree",
             height=6, selectmode="browse",
         )
-        self.log.column("#0", width=700, stretch=True)
-        self.log.tag_configure("error", foreground="#e8edf2")
-        self.log.tag_configure("signal", foreground="#e8edf2")
-        self.log.tag_configure("message", foreground="#e8edf2")
-        self.log.tag_configure("configured", foreground="#e8edf2")
-        self.log.tag_configure("group_rule", foreground="#e8edf2")
-        self.log.tag_configure("disabled", foreground="#e8edf2")
+        self.log.column("#0", width=520, stretch=True)
+        self.log.tag_configure("error", foreground="#edf4ef")
+        self.log.tag_configure("signal", foreground="#edf4ef")
+        self.log.tag_configure("message", foreground="#edf4ef")
+        self.log.tag_configure("configured", foreground="#edf4ef")
+        self.log.tag_configure("group_rule", foreground="#edf4ef")
+        self.log.tag_configure("disabled", foreground="#edf4ef")
         activity_scroll = ttk.Scrollbar(
             activity_log, orient="vertical", command=self.log.yview,
         )
@@ -1728,62 +2164,90 @@ class TelegramMonitor:
         self._activity_messages = {}
         self._activity_images = {}
         self._activity_filtered_out = set()
-        sticker_tools = tk.Frame(activity, bg="#101817")
-        sticker_tools.pack(fill="x", pady=(0, 5))
-        self.classify_selected_sticker_button = tk.Button(
-            sticker_tools, text="CLASIFICAR STICKER",
-            command=self.classify_selected_sticker, state="disabled",
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8, pady=4,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
+
+        self.activity_tools = self._register_role(tk.Frame(activity, bg="#101817"), "panel")
+        self.activity_tools.pack(fill="x")
+        self.activity_rule_tools = self._register_role(tk.Frame(self.activity_tools, bg="#101817"), "panel")
+        self.classify_selected_sticker_button = self._register_role(
+            tk.Button(
+                self.activity_rule_tools, text="CLASIFICAR STICKER",
+                command=self.classify_selected_sticker, state="disabled",
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=9, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
         self.classify_selected_sticker_button.pack(side="left")
-        self.configure_message_button = tk.Button(
-            sticker_tools, text="CONFIGURAR MENSAJE",
-            command=self.configure_selected_message, state="disabled",
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8, pady=4,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        self.configure_message_button = self._register_role(
+            tk.Button(
+                self.activity_rule_tools, text="CONFIGURAR MENSAJE",
+                command=self.configure_selected_message, state="disabled",
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=9, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
-        self.configure_message_button.pack(side="left", padx=(8, 0))
-        self.group_rules_button = tk.Button(
-            sticker_tools, text="REGLAS DEL GRUPO",
-            command=self.manage_selected_group_rules, state="disabled",
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8, pady=4,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        self.configure_message_button.pack(side="left", padx=(6, 0))
+        self.group_rules_button = self._register_role(
+            tk.Button(
+                self.activity_rule_tools, text="REGLAS DEL GRUPO",
+                command=self.manage_selected_group_rules, state="disabled",
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=9, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
-        self.group_rules_button.pack(side="left", padx=(8, 0))
-        self.classify_saved_sticker_button = tk.Button(
-            sticker_tools, text="ABRIR STICKER…",
-            command=self.choose_saved_sticker, bg="#344454",
-            activebackground="#405363", fg="white", activeforeground="white",
-            relief="flat", padx=8, pady=4, font=("Segoe UI", 7, "bold"),
-            cursor="hand2",
+        self.group_rules_button.pack(side="left", padx=(6, 0))
+        self.classify_saved_sticker_button = self._register_role(
+            tk.Button(
+                self.activity_rule_tools, text="ABRIR STICKER…",
+                command=self.choose_saved_sticker, bg="#16221f",
+                activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#edf4ef", relief="flat", padx=9, pady=5,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         )
-        self.classify_saved_sticker_button.pack(side="left", padx=(8, 0))
-        self.history_button = tk.Button(
-            sticker_tools, text="HISTORIAL COMPLETO", command=self.show_history,
-            bg="#344454", activebackground="#405363", fg="white",
-            activeforeground="white", relief="flat", padx=8, pady=4,
-            font=("Segoe UI", 7, "bold"), cursor="hand2",
+        self.classify_saved_sticker_button.pack(side="left", padx=(6, 0))
+        self.history_button = self._register_role(
+            tk.Button(
+                self.activity_tools, text="HISTORIAL COMPLETO", command=self.show_history,
+                bg="#197a55", activebackground="#238f65", fg="#ffffff",
+                activeforeground="#ffffff", relief="flat", padx=12, pady=5,
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "green",
         )
-        self.history_button.pack(side="right")
 
-        detail_panel = tk.Frame(
-            self.activity_page, bg="#101817", padx=12, pady=10,
-            highlightthickness=1, highlightbackground="#283a33",
+        self.detail_panel = self._register_role(
+            tk.Frame(
+                self.activity_page, bg="#101817", padx=14, pady=12,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "panel",
         )
-        detail_panel.grid(row=0, column=1, sticky="nsew", padx=(8, 18), pady=12)
-        tk.Label(
-            detail_panel, text="REGISTRO DEL MENSAJE",
-            bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w", pady=(0, 5))
-        self.detail = tk.Text(
-            detail_panel, height=12, bg="#080d0c", fg="#c7d4cd",
-            font=("Segoe UI", 9), relief="flat", wrap="word",
-            borderwidth=0, padx=12, pady=10, spacing1=2,
-            highlightthickness=1, highlightbackground="#303943",
+        self._register_role(
+            tk.Label(
+                self.detail_panel, text="REGISTRO DEL MENSAJE",
+                bg="#101817", fg="#edf4ef", font=("Segoe UI", 9, "bold"),
+            ),
+            "panel_text",
+        ).pack(anchor="w", pady=(0, 6))
+        self.detail = self._register_role(
+            tk.Text(
+                self.detail_panel, height=10, bg="#0b1211", fg="#edf4ef",
+                font=("Segoe UI", 9), relief="flat", wrap="word",
+                borderwidth=0, padx=12, pady=10, spacing1=2,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "field",
         )
         self.detail.pack(fill="both", expand=True)
         self._set_detail(
@@ -1793,10 +2257,214 @@ class TelegramMonitor:
         self.log.bind("<<TreeviewSelect>>", self.show_selected)
         self.log.bind("<Double-1>", self.configure_selected_message)
         self.log.bind("<Button-3>", self._show_activity_context_menu)
+
         self._build_dashboard_page()
         self._build_orders_page()
+        self._apply_responsive_layout(force=True)
+        self.root.bind("<Configure>", self._schedule_responsive_layout, add="+")
         self._select_panel_page(self.summary_page)
         self.root.after(500, self._refresh_operations_view)
+
+    def _on_settings_canvas_configure(self, event) -> None:
+        self.settings_canvas.itemconfigure(self._settings_canvas_window, width=event.width)
+
+    def _on_settings_mousewheel(self, event) -> None:
+        if not hasattr(self, "settings_canvas") or not self.settings_canvas.winfo_exists():
+            return
+        if hasattr(self, "group_listbox") and event.widget is self.group_listbox:
+            return
+        try:
+            delta = int(-1 * (event.delta / 120))
+            if delta:
+                self.settings_canvas.yview_scroll(delta, "units")
+        except (tk.TclError, ZeroDivisionError):
+            return
+
+    def _bind_settings_mousewheel(self, enable: bool) -> None:
+        if enable:
+            self.root.bind_all("<MouseWheel>", self._on_settings_mousewheel)
+        else:
+            self.root.unbind_all("<MouseWheel>")
+
+    def _schedule_responsive_layout(self, event=None) -> None:
+        if event is not None and event.widget is not self.root:
+            return
+        pending = getattr(self, "_layout_after", None)
+        if pending:
+            try:
+                self.root.after_cancel(pending)
+            except tk.TclError:
+                pass
+        self._layout_after = self.root.after(45, self._apply_responsive_layout)
+
+    def _apply_responsive_layout(self, force: bool = False) -> None:
+        self._layout_after = None
+        if not self.root.winfo_exists():
+            return
+        width = max(self.root.winfo_width(), 720)
+        if width <= 1:
+            width = 1260
+        mode = "wide" if width >= 980 else "narrow"
+        content_w = max(360, width - 84)
+
+        # Keep wrapping labels synced with the live window width
+        for label, offset in (
+            (getattr(self, "warning_label", None), 40),
+            (getattr(self, "trade_status", None), 48),
+            (getattr(self, "control_status", None), 48),
+            (getattr(self, "mobile_status_label", None), 48),
+            (getattr(self, "summary_trade_detail", None), 60),
+            (getattr(self, "summary_status", None), 60),
+        ):
+            if label is not None and label.winfo_exists():
+                self._safe_widget_configure(label, wraplength=max(240, content_w - offset))
+
+        if not force and mode == self._layout_mode:
+            return
+        self._layout_mode = mode
+
+        # --- AJUSTES: Top row (Telegram + Grupos) ---
+        for child in (self.auth_panel, self.group_panel):
+            child.grid_forget()
+        if mode == "wide":
+            self.settings_top_row.grid_columnconfigure(0, weight=7, uniform="top_pair")
+            self.settings_top_row.grid_columnconfigure(1, weight=5, uniform="top_pair")
+            self.auth_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 6), pady=0)
+            self.group_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0), pady=0)
+        else:
+            self.settings_top_row.grid_columnconfigure(0, weight=1, uniform="")
+            self.settings_top_row.grid_columnconfigure(1, weight=0, uniform="")
+            self.auth_panel.grid(row=0, column=0, sticky="ew", padx=0, pady=(0, 10))
+            self.group_panel.grid(row=1, column=0, sticky="ew", padx=0, pady=0)
+
+        # --- AJUSTES: MT5 row ---
+        sym_box, vol_box, trade_btn, sched_btn, capture_chk = self._mt5_cells
+        for w in self._mt5_cells:
+            w.grid_forget()
+        for col in range(5):
+            self.mt5_row.grid_columnconfigure(col, weight=0)
+        if mode == "wide":
+            self.mt5_row.grid_columnconfigure(0, weight=2)
+            self.mt5_row.grid_columnconfigure(1, weight=1)
+            self.mt5_row.grid_columnconfigure(4, weight=2)
+            sym_box.grid(row=0, column=0, sticky="ew", padx=(0, 8))
+            vol_box.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+            trade_btn.grid(row=0, column=2, sticky="sew", padx=(0, 8))
+            sched_btn.grid(row=0, column=3, sticky="sew", padx=(0, 12))
+            capture_chk.grid(row=0, column=4, sticky="se")
+        else:
+            self.mt5_row.grid_columnconfigure(0, weight=2)
+            self.mt5_row.grid_columnconfigure(1, weight=1)
+            self.mt5_row.grid_columnconfigure(2, weight=2)
+            sym_box.grid(row=0, column=0, sticky="ew", padx=(0, 8), pady=(0, 8))
+            vol_box.grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=(0, 8))
+            trade_btn.grid(row=0, column=2, sticky="sew", pady=(0, 8))
+            sched_btn.grid(row=1, column=0, columnspan=2, sticky="w", padx=(0, 8))
+            capture_chk.grid(row=1, column=2, sticky="e")
+
+        # --- AJUSTES: Reglas Visionarios V2 ---
+        for w in self._rule_boxes:
+            w.grid_forget()
+        for col in range(3):
+            self.rules_row.grid_columnconfigure(col, weight=0, uniform="")
+        if mode == "wide":
+            for col in range(3):
+                self.rules_row.grid_columnconfigure(col, weight=1, uniform="rules")
+            self._rule_boxes[0].grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+            self._rule_boxes[1].grid(row=0, column=1, sticky="nsew", padx=6)
+            self._rule_boxes[2].grid(row=0, column=2, sticky="nsew", padx=(6, 0))
+        else:
+            self.rules_row.grid_columnconfigure(0, weight=1)
+            self._rule_boxes[0].grid(row=0, column=0, sticky="ew", pady=(0, 6))
+            self._rule_boxes[1].grid(row=1, column=0, sticky="ew", pady=(0, 6))
+            self._rule_boxes[2].grid(row=2, column=0, sticky="ew")
+
+        # --- AJUSTES: Bot remoto ---
+        remote_info, token_entry, bot_btn = self._remote_cells
+        for w in self._remote_cells:
+            w.grid_forget()
+        for col in range(3):
+            self.remote_row.grid_columnconfigure(col, weight=0)
+        if mode == "wide":
+            self.remote_row.grid_columnconfigure(1, weight=1)
+            remote_info.grid(row=0, column=0, sticky="w", padx=(0, 12))
+            token_entry.grid(row=0, column=1, sticky="ew", ipady=4, padx=(0, 8))
+            bot_btn.grid(row=0, column=2, sticky="e")
+        else:
+            self.remote_row.grid_columnconfigure(0, weight=1)
+            remote_info.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+            token_entry.grid(row=1, column=0, sticky="ew", ipady=4, padx=(0, 8))
+            bot_btn.grid(row=1, column=1, sticky="e")
+
+        # --- AJUSTES: Conexión APK ---
+        for w in self._apk_boxes:
+            w.grid_forget()
+        self.apk_fields_row.grid_columnconfigure(0, weight=0, uniform="")
+        self.apk_fields_row.grid_columnconfigure(1, weight=0, uniform="")
+        if mode == "wide":
+            self.apk_fields_row.grid_columnconfigure(0, weight=1, uniform="apk")
+            self.apk_fields_row.grid_columnconfigure(1, weight=1, uniform="apk")
+            self._apk_boxes[0].grid(row=0, column=0, sticky="ew", padx=(0, 8))
+            self._apk_boxes[1].grid(row=0, column=1, sticky="ew", padx=(8, 0))
+        else:
+            self.apk_fields_row.grid_columnconfigure(0, weight=1)
+            self._apk_boxes[0].grid(row=0, column=0, sticky="ew", pady=(0, 8))
+            self._apk_boxes[1].grid(row=1, column=0, sticky="ew")
+
+        # --- RESUMEN: KPIs (4 cols wide, 2x2 narrow) + bottom row ---
+        for card in self.summary_kpi_frames:
+            card.grid_forget()
+        for col in range(4):
+            self.summary_kpi_row.grid_columnconfigure(col, weight=0, uniform="")
+        if mode == "wide":
+            for col in range(4):
+                self.summary_kpi_row.grid_columnconfigure(col, weight=1, uniform="kpi")
+                self.summary_kpi_frames[col].grid(
+                    row=0, column=col, sticky="nsew",
+                    padx=(0 if col == 0 else 6, 0 if col == 3 else 6),
+                )
+        else:
+            for col in range(2):
+                self.summary_kpi_row.grid_columnconfigure(col, weight=1, uniform="kpi")
+            for idx, card in enumerate(self.summary_kpi_frames):
+                card.grid(
+                    row=idx // 2, column=idx % 2, sticky="nsew",
+                    padx=(0 if idx % 2 == 0 else 6, 0 if idx % 2 == 1 else 6),
+                    pady=(0 if idx < 2 else 8, 0),
+                )
+
+        self.summary_focus_card.grid_forget()
+        self.summary_bottom_row.grid_columnconfigure(0, weight=1)
+        self.summary_bottom_row.grid_rowconfigure(0, weight=1)
+        self.summary_focus_card.grid(row=0, column=0, sticky="nsew")
+
+        # --- ACTIVIDAD: split pane + wrapping action bar ---
+        self.activity.grid_forget()
+        self.detail_panel.grid_forget()
+        for col in range(2):
+            self.activity_page.grid_columnconfigure(col, weight=0, uniform="")
+        for row in range(2):
+            self.activity_page.grid_rowconfigure(row, weight=0)
+        if mode == "wide":
+            self.activity_page.grid_columnconfigure(0, weight=3, uniform="activity")
+            self.activity_page.grid_columnconfigure(1, weight=2, uniform="activity")
+            self.activity_page.grid_rowconfigure(0, weight=1)
+            self.activity.grid(row=0, column=0, sticky="nsew", padx=(4, 6), pady=12)
+            self.detail_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 4), pady=12)
+            self.activity_rule_tools.pack_forget()
+            self.history_button.pack_forget()
+            self.activity_rule_tools.pack(side="left")
+            self.history_button.pack(side="right")
+        else:
+            self.activity_page.grid_columnconfigure(0, weight=1)
+            self.activity_page.grid_rowconfigure(0, weight=3)
+            self.activity_page.grid_rowconfigure(1, weight=2)
+            self.activity.grid(row=0, column=0, sticky="nsew", padx=4, pady=(12, 6))
+            self.detail_panel.grid(row=1, column=0, sticky="nsew", padx=4, pady=(6, 12))
+            self.activity_rule_tools.pack_forget()
+            self.history_button.pack_forget()
+            self.activity_rule_tools.pack(anchor="w", pady=(0, 6))
+            self.history_button.pack(anchor="e")
 
     def _select_panel_page(self, page) -> None:
         if hasattr(self, "workspace") and self.workspace.winfo_exists():
@@ -1804,156 +2472,203 @@ class TelegramMonitor:
 
     def _build_dashboard_page(self) -> None:
         page = self.summary_page
-        for column in range(4):
-            page.grid_columnconfigure(column, weight=1, uniform="summary")
-        page.grid_rowconfigure(2, weight=1)
-        tk.Label(
-            page, text="CENTRO DE CONTROL", bg="#080d0c", fg="#9aada4",
-            font=("Segoe UI", 8, "bold"),
-        ).grid(row=0, column=0, columnspan=4, sticky="w", padx=20, pady=(16, 2))
-        tk.Label(
-            page, text="Operaciones y seguimiento", bg="#080d0c", fg="#edf4ef",
-            font=("Segoe UI", 20, "bold"),
-        ).grid(row=1, column=0, columnspan=4, sticky="w", padx=20, pady=(0, 12))
+        page.grid_columnconfigure(0, weight=1)
+        page.grid_rowconfigure(3, weight=1)
+        self._register_role(
+            tk.Label(
+                page, text="CENTRO DE CONTROL", bg="#080d0c", fg="#93a89e",
+                font=("Segoe UI", 8, "bold"),
+            ),
+            "window_muted",
+        ).grid(row=0, column=0, sticky="w", padx=4, pady=(14, 2))
+        self._register_role(
+            tk.Label(
+                page, text="Operaciones y seguimiento", bg="#080d0c", fg="#edf4ef",
+                font=("Segoe UI", 19, "bold"),
+            ),
+            "window_text",
+        ).grid(row=1, column=0, sticky="w", padx=4, pady=(0, 12))
+
+        self.summary_kpi_row = self._register_role(tk.Frame(page, bg="#080d0c"), "window")
+        self.summary_kpi_row.grid(row=2, column=0, sticky="ew", padx=4, pady=(0, 12))
 
         cards = (
-            ("ÓRDENES ACTIVAS", "Posiciones abiertas", "00", "#edf4ef", "summary_active_value"),
-            ("PROGRAMADAS", "Pendientes en MT5", "00", "#e5bf69", "summary_pending_value"),
-            ("P/L ABIERTO", "Cuenta MT5 · moneda local", "$0.00", "#50dea0", "summary_profit_value"),
-            ("ESTADO MT5", "Terminal y puente", "COMPROBANDO", "#9aada4", "summary_connection_value"),
+            ("ÓRDENES ACTIVAS", "Posiciones abiertas", "00", "panel_text", "summary_active_value"),
+            ("PROGRAMADAS", "Pendientes en MT5", "00", "amber_value", "summary_pending_value"),
+            ("P/L ABIERTO", "Cuenta MT5 · moneda local", "$0.00", "accent_value", "summary_profit_value"),
+            ("ESTADO MT5", "Terminal y puente", "COMPROBANDO", "muted", "summary_connection_value"),
         )
-        for column, (heading, detail, initial, color, attribute) in enumerate(cards):
-            card = tk.Frame(
-                page, bg="#101817", padx=16, pady=12,
-                highlightthickness=1, highlightbackground="#283a33",
+        color_map = {
+            "panel_text": "#edf4ef",
+            "amber_value": "#e5bf69",
+            "accent_value": "#50dea0",
+            "muted": "#93a89e",
+        }
+        kpi_frames = []
+        for idx, (heading, detail, initial, role, attribute) in enumerate(cards):
+            card = self._register_role(
+                tk.Frame(
+                    self.summary_kpi_row, bg="#101817", padx=16, pady=14,
+                    highlightthickness=1, highlightbackground="#243731",
+                ),
+                "panel",
             )
-            card.grid(
-                row=2, column=column, sticky="nsew",
-                padx=(18 if column == 0 else 6, 6 if column < 3 else 18),
-                pady=(0, 14),
-            )
-            tk.Label(
-                card, text=heading, bg="#101817", fg="#9aada4",
-                font=("Segoe UI", 8, "bold"),
+            self._register_role(
+                tk.Label(
+                    card, text=heading, bg="#101817", fg="#93a89e",
+                    font=("Segoe UI", 8, "bold"),
+                ),
+                "muted",
             ).pack(anchor="w")
-            value = tk.Label(
-                card, text=initial, bg="#101817", fg=color,
-                font=("Segoe UI", 22 if column < 3 else 16, "bold"),
+            value = self._register_role(
+                tk.Label(
+                    card, text=initial, bg="#101817", fg=color_map[role],
+                    font=("Segoe UI", 22 if idx < 3 else 15, "bold"),
+                ),
+                role,
             )
             setattr(self, attribute, value)
-            value.pack(anchor="w", pady=(5, 0))
-            tk.Label(
-                card, text=detail, bg="#101817", fg="#9aada4",
-                font=("Segoe UI", 8),
-            ).pack(anchor="w", pady=(1, 0))
+            value.pack(anchor="w", pady=(6, 2))
+            self._register_role(
+                tk.Label(
+                    card, text=detail, bg="#101817", fg="#6f847b",
+                    font=("Segoe UI", 8),
+                ),
+                "dim",
+            ).pack(anchor="w")
+            kpi_frames.append(card)
+        self.summary_kpi_frames = tuple(kpi_frames)
 
-        focus = tk.Frame(
-            page, bg="#101817", padx=20, pady=18,
-            highlightthickness=1, highlightbackground="#283a33",
+        self.summary_bottom_row = self._register_role(tk.Frame(page, bg="#080d0c"), "window")
+        self.summary_bottom_row.grid(row=3, column=0, sticky="nsew", padx=4, pady=(0, 8))
+
+        focus = self._register_role(
+            tk.Frame(
+                self.summary_bottom_row, bg="#101817", padx=20, pady=18,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "panel",
         )
-        focus.grid(row=3, column=0, columnspan=3, sticky="nsew", padx=(18, 8), pady=(0, 14))
-        tk.Label(
-            focus, text="SEGUIMIENTO EN VIVO", bg="#101817", fg="#9aada4",
-            font=("Segoe UI", 9, "bold"),
+        self.summary_focus_card = focus
+        self._register_role(
+            tk.Label(
+                focus, text="SEGUIMIENTO EN VIVO", bg="#101817", fg="#93a89e",
+                font=("Segoe UI", 9, "bold"),
+            ),
+            "muted",
         ).pack(anchor="w")
-        self.summary_trade_title = tk.Label(
-            focus, text="Sin operaciones activas ni programadas",
-            bg="#101817", fg="#edf4ef", font=("Segoe UI", 18, "bold"),
+        self.summary_trade_title = self._register_role(
+            tk.Label(
+                focus, text="Sin operaciones activas ni programadas",
+                bg="#101817", fg="#edf4ef", font=("Segoe UI", 17, "bold"),
+                anchor="w", justify="left",
+            ),
+            "panel_text",
         )
-        self.summary_trade_title.pack(anchor="w", pady=(9, 5))
-        self.summary_trade_detail = tk.Label(
-            focus, text="Conecta MT5 para ver el estado de tus órdenes.",
-            bg="#101817", fg="#9aada4", font=("Segoe UI", 11),
+        self.summary_trade_title.pack(anchor="w", pady=(10, 6))
+        self.summary_trade_detail = self._register_role(
+            tk.Label(
+                focus, text="Conecta MT5 para ver el estado de tus órdenes.",
+                bg="#101817", fg="#93a89e", font=("Segoe UI", 10),
+                anchor="w", justify="left", wraplength=600,
+            ),
+            "muted",
         )
         self.summary_trade_detail.pack(anchor="w")
-        self.summary_status = tk.Label(
-            focus, text="Los datos de ejemplo no sustituyen el estado de MT5.",
-            bg="#101817", fg="#74877e", font=("Segoe UI", 9),
+        self.summary_status = self._register_role(
+            tk.Label(
+                focus, text="Los datos de ejemplo no sustituyen el estado de MT5.",
+                bg="#101817", fg="#6f847b", font=("Segoe UI", 9),
+                anchor="w", justify="left", wraplength=600,
+            ),
+            "dim",
         )
         self.summary_status.pack(anchor="w", pady=(22, 0))
-
-        shortcuts = tk.Frame(
-            page, bg="#101817", padx=18, pady=18,
-            highlightthickness=1, highlightbackground="#283a33",
-        )
-        shortcuts.grid(row=3, column=3, sticky="nsew", padx=(8, 18), pady=(0, 14))
-        tk.Label(
-            shortcuts, text="ACCESO RÁPIDO", bg="#101817", fg="#edf4ef",
-            font=("Segoe UI", 10, "bold"),
-        ).pack(anchor="w", pady=(0, 12))
-        for title, target in (
-            ("VER ÓRDENES", self.orders_page),
-            ("TELEGRAM Y GRUPOS", self.telegram_page),
-            ("AJUSTES DE OPERACIÓN", self.settings_page),
-            ("ACTIVIDAD RECIENTE", self.activity_page),
-        ):
-            tk.Button(
-                shortcuts, text=title,
-                command=lambda selected=target: self._select_panel_page(selected),
-                bg="#141f1c", activebackground="#16382b", fg="#edf4ef",
-                activeforeground="#50dea0", relief="flat", anchor="w",
-                padx=12, pady=10, font=("Segoe UI", 9, "bold"), cursor="hand2",
-            ).pack(fill="x", pady=4)
 
     def _build_orders_page(self) -> None:
         page = self.orders_page
         page.grid_columnconfigure(0, weight=1)
-        page.grid_rowconfigure(3, weight=1)
-        tk.Label(
-            page, text="ÓRDENES MT5", bg="#080d0c", fg="#9aada4",
-            font=("Segoe UI", 8, "bold"),
-        ).grid(row=0, column=0, sticky="w", padx=20, pady=(16, 2))
-        tk.Label(
-            page, text="Activas y programadas", bg="#080d0c", fg="#edf4ef",
-            font=("Segoe UI", 20, "bold"),
-        ).grid(row=1, column=0, sticky="w", padx=20, pady=(0, 12))
+        page.grid_rowconfigure(2, weight=1)
+        header = self._register_role(tk.Frame(page, bg="#080d0c"), "window")
+        header.grid(row=0, column=0, sticky="ew", padx=4, pady=(14, 10))
+        title_box = self._register_role(tk.Frame(header, bg="#080d0c"), "window")
+        title_box.pack(side="left")
+        self._register_role(
+            tk.Label(
+                title_box, text="ÓRDENES MT5", bg="#080d0c", fg="#93a89e",
+                font=("Segoe UI", 8, "bold"),
+            ),
+            "window_muted",
+        ).pack(anchor="w")
+        self._register_role(
+            tk.Label(
+                title_box, text="Activas y programadas", bg="#080d0c", fg="#edf4ef",
+                font=("Segoe UI", 19, "bold"),
+            ),
+            "window_text",
+        ).pack(anchor="w")
 
-        toolbar = tk.Frame(page, bg="#080d0c")
-        toolbar.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 8))
+        toolbar = self._register_role(tk.Frame(page, bg="#080d0c"), "window")
+        toolbar.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 8))
         self.order_filter_var = tk.StringVar(value="Todas")
         self.order_filter_buttons = {}
         for name in ("Todas", "Activas", "Programadas"):
-            button = tk.Button(
-                toolbar, text=name.upper(),
-                command=lambda selected=name: self._set_order_filter(selected),
-                bg="#16382b" if name == "Todas" else "#141f1c",
-                activebackground="#16382b",
-                fg="#50dea0" if name == "Todas" else "#9aada4",
-                activeforeground="#50dea0", relief="flat", padx=14, pady=7,
-                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            active = name == "Todas"
+            button = self._register_role(
+                tk.Button(
+                    toolbar, text=name.upper(),
+                    command=lambda selected=name: self._set_order_filter(selected),
+                    bg="#153629" if active else "#16221f",
+                    activebackground="#153629",
+                    fg="#50dea0" if active else "#93a89e",
+                    activeforeground="#50dea0", relief="flat", padx=14, pady=6,
+                    highlightthickness=1, highlightbackground="#243731",
+                    font=("Segoe UI", 8, "bold"), cursor="hand2",
+                ),
+                "badge_green" if active else "button",
             )
             button.pack(side="left", padx=(0, 6))
             self.order_filter_buttons[name] = button
-        tk.Button(
-            toolbar, text="ACTUALIZAR", command=self._refresh_operations_now,
-            bg="#141f1c", activebackground="#16382b", fg="#edf4ef",
-            activeforeground="#50dea0", relief="flat", padx=14, pady=7,
-            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        self._register_role(
+            tk.Button(
+                toolbar, text="↻ ACTUALIZAR", command=self._refresh_operations_now,
+                bg="#16221f", activebackground="#1e2f2a", fg="#edf4ef",
+                activeforeground="#50dea0", relief="flat", padx=14, pady=6,
+                highlightthickness=1, highlightbackground="#243731",
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "button",
         ).pack(side="right")
 
-        table_card = tk.Frame(
-            page, bg="#101817", padx=12, pady=10,
-            highlightthickness=1, highlightbackground="#283a33",
+        table_card = self._register_role(
+            tk.Frame(
+                page, bg="#101817", padx=12, pady=12,
+                highlightthickness=1, highlightbackground="#243731",
+            ),
+            "panel",
         )
-        table_card.grid(row=3, column=0, sticky="nsew", padx=18, pady=(0, 12))
+        table_card.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 8))
         table_card.grid_columnconfigure(0, weight=1)
         table_card.grid_rowconfigure(0, weight=1)
         columns = ("symbol", "side", "volume", "entry", "market", "phase", "result", "state")
-        self.orders_tree = ttk.Treeview(
-            table_card, columns=columns, show="headings", selectmode="browse",
-            style="Orders.Treeview",
+        self.orders_tree = self._register_role(
+            ttk.Treeview(
+                table_card, columns=columns, show="headings", selectmode="browse",
+                style="Orders.Treeview",
+            ),
+            "tree",
         )
         for key, title, width in (
-            ("symbol", "PAR", 135), ("side", "LADO", 85), ("volume", "LOTE", 85),
-            ("entry", "ENTRADA", 120), ("market", "MERCADO", 120),
-            ("phase", "FASE", 125), ("result", "P/L · PIPS", 170),
-            ("state", "ESTADO", 130),
+            ("symbol", "PAR", 125), ("side", "LADO", 85), ("volume", "LOTE", 75),
+            ("entry", "ENTRADA", 110), ("market", "MERCADO", 110),
+            ("phase", "FASE", 115), ("result", "P/L · PIPS", 160),
+            ("state", "ESTADO", 120),
         ):
             self.orders_tree.heading(key, text=title)
-            self.orders_tree.column(key, width=width, minwidth=70, anchor="center")
+            self.orders_tree.column(key, width=width, minwidth=70, anchor="center", stretch=True)
         self.orders_tree.tag_configure("open", foreground="#50dea0")
         self.orders_tree.tag_configure("pending", foreground="#e5bf69")
-        self.orders_tree.tag_configure("waiting", foreground="#9aada4")
+        self.orders_tree.tag_configure("waiting", foreground="#93a89e")
         vertical = ttk.Scrollbar(table_card, orient="vertical", command=self.orders_tree.yview)
         horizontal = ttk.Scrollbar(table_card, orient="horizontal", command=self.orders_tree.xview)
         self.orders_tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
@@ -1962,27 +2677,36 @@ class TelegramMonitor:
         horizontal.grid(row=1, column=0, sticky="ew")
         self.orders_tree.bind("<<TreeviewSelect>>", self._on_order_selection)
 
-        footer = tk.Frame(table_card, bg="#101817")
-        footer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        self.scheduled_signals_status = tk.Label(
-            footer, text="Cargando estado de MT5…", bg="#101817", fg="#9aada4",
-            anchor="w", font=("Segoe UI", 9),
+        footer = self._register_role(tk.Frame(table_card, bg="#101817"), "panel")
+        footer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.scheduled_signals_status = self._register_role(
+            tk.Label(
+                footer, text="Cargando estado de MT5…", bg="#101817", fg="#93a89e",
+                anchor="w", font=("Segoe UI", 9),
+            ),
+            "muted",
         )
         self.scheduled_signals_status.pack(side="left", fill="x", expand=True)
-        self.cancel_selected_order_button = tk.Button(
-            footer, text="CANCELAR PENDIENTE",
-            command=self._cancel_selected_scheduled_signal, state="disabled",
-            bg="#322c1b", activebackground="#4b4128", fg="#e5bf69",
-            activeforeground="#edf4ef", relief="flat", padx=12, pady=6,
-            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        self.cancel_selected_order_button = self._register_role(
+            tk.Button(
+                footer, text="CANCELAR PENDIENTE",
+                command=self._cancel_selected_scheduled_signal, state="disabled",
+                bg="#2f2818", activebackground="#4b4128", fg="#e5bf69",
+                activeforeground="#edf4ef", relief="flat", padx=12, pady=6,
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "warning",
         )
         self.cancel_selected_order_button.pack(side="right", padx=(6, 0))
-        tk.Button(
-            footer, text="CANCELAR TODAS",
-            command=self._cancel_all_scheduled_signals,
-            bg="#702f39", activebackground="#873d48", fg="#edf4ef",
-            activeforeground="#ffffff", relief="flat", padx=12, pady=6,
-            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        self._register_role(
+            tk.Button(
+                footer, text="CANCELAR TODAS",
+                command=self._cancel_all_scheduled_signals,
+                bg="#4f2229", activebackground="#702f39", fg="#f07886",
+                activeforeground="#ffffff", relief="flat", padx=12, pady=6,
+                font=("Segoe UI", 8, "bold"), cursor="hand2",
+            ),
+            "danger_soft",
         ).pack(side="right")
         self._order_session_by_iid = {}
         self._order_state_by_iid = {}
@@ -1990,11 +2714,13 @@ class TelegramMonitor:
 
     def _select_order_filter(self, selected: str) -> None:
         self.order_filter_var.set(selected)
+        colors = self._theme_colors()
         for name, button in self.order_filter_buttons.items():
             active = name == selected
+            self._theme_roles[button] = "badge_green" if active else "button"
             button.configure(
-                bg="#16382b" if active else "#141f1c",
-                fg="#50dea0" if active else "#9aada4",
+                bg=colors["selected"] if active else colors["control"],
+                fg=colors["green_text"] if active else colors["muted"],
             )
         self._refresh_operations_now()
 
@@ -2026,13 +2752,14 @@ class TelegramMonitor:
         self._operations_refresh_after = None
         if not self.root.winfo_exists() or not hasattr(self, "orders_tree"):
             return
+        colors = self._theme_colors()
         try:
             snapshots = self.visionarios_manager.live_status() if self.visionarios_manager else []
         except Exception as exc:
             message = f"No se pudo leer el estado de MT5: {exc}"
-            self.scheduled_signals_status.configure(text=message, fg="#f07886")
-            self.summary_connection_value.configure(text="ERROR MT5", fg="#f07886")
-            self.summary_status.configure(text=message, fg="#f07886")
+            self.scheduled_signals_status.configure(text=message, fg=colors["red_text"])
+            self.summary_connection_value.configure(text="ERROR MT5", fg=colors["red_text"])
+            self.summary_status.configure(text=message, fg=colors["red_text"])
             self._operations_refresh_after = self.root.after(2000, self._refresh_operations_view)
             return
 
@@ -2118,7 +2845,7 @@ class TelegramMonitor:
         connected = bool(terminal and account and getattr(terminal, "connected", True))
         self.summary_connection_value.configure(
             text="CONECTADO" if connected else "DESCONECTADO",
-            fg="#50dea0" if connected else "#e5bf69",
+            fg=colors["green_text"] if connected else colors["amber_text"],
         )
         if rows:
             lead = rows[0]
@@ -2139,20 +2866,20 @@ class TelegramMonitor:
         ) + (" · Telegram leyendo" if self.listener_active else " · Telegram detenido") + mt5_error
         self.summary_status.configure(
             text=connection_text,
-            fg="#f07886" if mt5_error else "#9aada4",
+            fg=colors["red_text"] if mt5_error else colors["muted"],
         )
         if not self.visionarios_manager:
             self.scheduled_signals_status.configure(
-                text="Gestor de operaciones no disponible.", fg="#e5bf69",
+                text="Gestor de operaciones no disponible.", fg=colors["amber_text"],
             )
         elif not rows:
             self.scheduled_signals_status.configure(
-                text="No hay órdenes activas ni programadas en MT5.", fg="#9aada4",
+                text="No hay órdenes activas ni programadas en MT5.", fg=colors["muted"],
             )
         else:
             self.scheduled_signals_status.configure(
                 text=f"{active_count} activa(s) · {pending_count} programada(s) o en espera.",
-                fg="#9aada4",
+                fg=colors["muted"],
             )
         self._operations_refresh_after = self.root.after(2000, self._refresh_operations_view)
 
@@ -2378,22 +3105,26 @@ class TelegramMonitor:
     def _theme_colors(self) -> dict[str, str]:
         if self.theme_mode == "light":
             return {
-                "window": "#F3F5F7", "panel": "#FFFFFF", "field": "#FFFFFF",
-                "control": "#E9EEF2", "border": "#D0D7DE", "text": "#17212B",
-                "muted": "#667085", "selected": "#DCE6EF", "green": "#137A4A",
-                "green_text": "#137A4A", "red": "#A6333E", "red_text": "#A6333E",
-                "amber": "#FFF4D6", "amber_text": "#8A5A00", "blue_text": "#246B9A",
-                "input_text": "#17212B", "selection_text": "#123B2B",
-                "tree_heading": "#E9EEF2",
+                "window": "#F1F4F6", "panel": "#FFFFFF", "field": "#F6F8FA",
+                "control": "#E8EDF1", "control_hover": "#DCE4EA",
+                "border": "#CDD6DE", "divider": "#E2E8ED",
+                "text": "#16212A", "muted": "#5C6975", "dim": "#7B8894",
+                "selected": "#DCF3E8", "green": "#137A4A",
+                "green_text": "#0F7648", "red": "#A6333E", "red_soft": "#FBE6E8",
+                "red_text": "#A6333E", "amber": "#FFF3D1", "amber_text": "#8A5A00",
+                "blue_text": "#246B9A", "input_text": "#16212A",
+                "selection_text": "#0F7648", "tree_heading": "#E8EDF1",
             }
         return {
-            "window": "#080D0C", "panel": "#101817", "field": "#080D0C",
-            "control": "#141F1C", "border": "#283A33", "text": "#EDF4EF",
-            "muted": "#9AADA4", "selected": "#16382B", "green": "#16382B",
-            "green_text": "#50DEA0", "red": "#702F39", "red_text": "#F07886",
-            "amber": "#322C1B", "amber_text": "#E5BF69", "blue_text": "#88B8FF",
-            "input_text": "#EDF4EF", "selection_text": "#EDF4EF",
-            "tree_heading": "#141F1C",
+            "window": "#080D0C", "panel": "#101817", "field": "#0B1211",
+            "control": "#16221F", "control_hover": "#1E2F2A",
+            "border": "#243731", "divider": "#1A2924",
+            "text": "#EDF4EF", "muted": "#93A89E", "dim": "#6F847B",
+            "selected": "#153629", "green": "#197A55",
+            "green_text": "#50DEA0", "red": "#702F39", "red_soft": "#4F2229",
+            "red_text": "#F07886", "amber": "#2F2818", "amber_text": "#E5BF69",
+            "blue_text": "#88B8FF", "input_text": "#EDF4EF",
+            "selection_text": "#EDF4EF", "tree_heading": "#16221F",
         }
 
     def _infer_theme_role(self, widget) -> str:
@@ -2411,7 +3142,10 @@ class TelegramMonitor:
             "#197a55": "green", "#238f65": "green", "#8d3540": "red",
             "#344454": "button", "#405363": "button",
             "#080d0c": "window", "#101817": "panel", "#141f1c": "button",
-            "#283a33": "border", "#16382b": "green", "#322c1b": "warning",
+            "#0b1211": "field", "#16221f": "button", "#1e2f2a": "button",
+            "#243731": "border", "#283a33": "border", "#1a2924": "divider",
+            "#153629": "badge_green", "#16382b": "badge_green",
+            "#2f2818": "warning", "#322c1b": "warning", "#4f2229": "danger_soft",
         }
         if widget_class in {"Entry", "Text", "Listbox"}:
             return "field"
@@ -2455,44 +3189,74 @@ class TelegramMonitor:
         role = self._theme_roles.get(widget, self._infer_theme_role(widget))
         self._theme_roles[widget] = role
         background_key = {
-            "window": "window", "panel": "panel", "field": "field",
-            "button": "control", "green": "green", "red": "red",
-            "warning": "amber", "border": "border", "tree": "panel",
+            "window": "window", "window_text": "window", "window_muted": "window",
+            "canvas": "window", "panel": "panel", "panel_text": "panel",
+            "panel_input": "panel", "muted": "panel", "dim": "panel",
+            "muted_check": "panel", "amber_value": "panel",
+            "accent_value": "panel", "field": "field", "field_readonly": "field",
+            "field_card": "field", "field_muted": "field", "field_dim": "field",
+            "field_check": "field", "button": "control", "green": "green",
+            "red": "red", "danger_soft": "red_soft", "warning": "amber",
+            "badge_green": "selected", "border": "border", "divider": "divider",
+            "tree": "panel",
         }.get(role, "panel")
         options = {"bg": colors[background_key], "highlightbackground": colors["border"]}
-        if widget_class in {"Entry", "Text", "Listbox", "Label", "Button", "Checkbutton", "Treeview", "Toplevel", "Tk"}:
+        if widget_class in {"Entry", "Text", "Listbox", "Label", "Button", "Checkbutton", "Spinbox", "Treeview", "Toplevel", "Tk"}:
             options["fg"] = colors["text"]
-        if role == "green" or role == "red":
-            options["fg"] = "#FFFFFF"
-        if role == "warning":
+        if role in {"muted", "window_muted", "field_muted", "muted_check"}:
+            options["fg"] = colors["muted"]
+        elif role in {"dim", "field_dim"}:
+            options["fg"] = colors["dim"]
+        elif role == "badge_green" or role == "accent_value":
+            options["fg"] = colors["green_text"]
+        elif role == "amber_value" or role == "warning":
             options["fg"] = colors["amber_text"]
-        if widget_class == "Label":
+        elif role == "danger_soft":
+            options["fg"] = colors["red_text"]
+        elif role == "green" or role == "red":
+            options["fg"] = "#FFFFFF"
+        if role == "field_readonly":
+            options["readonlybackground"] = colors["field"]
+        if role in {"field", "field_readonly", "panel_input"}:
+            options["highlightcolor"] = colors["green_text"]
+        if widget_class == "Label" and role not in {
+            "muted", "window_muted", "field_muted", "dim", "field_dim",
+            "badge_green", "accent_value", "amber_value", "warning", "danger_soft",
+        }:
             try:
                 old_fg = str(widget.cget("fg")).lower()
             except tk.TclError:
                 old_fg = ""
             semantic = {
-                "#57d99a": colors["green_text"], "#ff7777": colors["red_text"],
-                "#e0a34a": colors["amber_text"], "#67b8ff": colors["blue_text"],
-                "#137a4a": colors["green_text"], "#a6333e": colors["red_text"],
-                "#8a5a00": colors["amber_text"], "#246b9a": colors["blue_text"],
+                "#57d99a": colors["green_text"], "#50dea0": colors["green_text"],
+                "#ff7777": colors["red_text"], "#f07886": colors["red_text"],
+                "#e0a34a": colors["amber_text"], "#e5bf69": colors["amber_text"],
+                "#67b8ff": colors["blue_text"], "#88b8ff": colors["blue_text"],
+                "#137a4a": colors["green_text"], "#0f7648": colors["green_text"],
+                "#a6333e": colors["red_text"], "#8a5a00": colors["amber_text"],
+                "#246b9a": colors["blue_text"],
             }
             if old_fg in semantic:
                 options["fg"] = semantic[old_fg]
         self._safe_widget_configure(widget, **options)
 
-        if widget_class in {"Entry", "Text"}:
+        if widget_class in {"Entry", "Text", "Spinbox"}:
             self._safe_widget_configure(widget, insertbackground=colors["text"])
+        if widget_class == "Spinbox":
+            self._safe_widget_configure(widget, buttonbackground=colors["control"])
         if widget_class == "Listbox":
             self._safe_widget_configure(
                 widget, selectbackground=colors["selected"],
-                selectforeground=colors["selection_text"],
+                selectforeground=colors["green_text"],
             )
         if widget_class in {"Button", "Checkbutton"}:
+            active_bg = colors["control_hover"] if role == "button" else colors[background_key]
             self._safe_widget_configure(
-                widget, activebackground=colors[background_key],
+                widget, activebackground=active_bg,
                 activeforeground=options.get("fg", colors["text"]),
             )
+            if widget_class == "Checkbutton":
+                self._safe_widget_configure(widget, selectcolor=colors["field"])
 
         for child in descendants:
             self._apply_theme_to(child, register=register)
@@ -2505,10 +3269,12 @@ class TelegramMonitor:
                 arrowcolor=colors["text"],
             )
             for tree_style in ("Treeview", "Activity.Treeview", "Orders.Treeview"):
+                tree_bg = colors["field"] if tree_style == "Activity.Treeview" else colors["panel"]
                 style.configure(
-                    tree_style, background=colors["panel"],
-                    fieldbackground=colors["panel"], foreground=colors["text"],
-                    rowheight=30 if tree_style in {"Activity.Treeview", "Orders.Treeview"} else 26,
+                    tree_style, background=tree_bg,
+                    fieldbackground=tree_bg, foreground=colors["text"],
+                    rowheight=30 if tree_style in {"Activity.Treeview", "Orders.Treeview"} else 28,
+                    font=("Segoe UI", 9),
                 )
                 style.map(
                     tree_style,
@@ -2517,11 +3283,11 @@ class TelegramMonitor:
                 )
             style.configure(
                 "Treeview.Heading", background=colors["tree_heading"],
-                foreground=colors["text"], font=("Segoe UI", 9, "bold"),
+                foreground=colors["text"], font=("Segoe UI", 8, "bold"),
             )
             style.configure(
                 "Oro.TNotebook", background=colors["window"], borderwidth=0,
-                tabmargins=(0, 6, 0, 0),
+                tabmargins=(0, 4, 0, 0),
             )
             style.configure(
                 "Oro.TNotebook.Tab", background=colors["control"],
@@ -2530,13 +3296,21 @@ class TelegramMonitor:
             )
             style.map(
                 "Oro.TNotebook.Tab",
-                background=[("selected", colors["green"]), ("active", colors["control"])],
+                background=[("selected", colors["selected"]), ("active", colors["control_hover"])],
                 foreground=[("selected", colors["green_text"]), ("active", colors["text"])],
             )
             style.configure(
                 "Vertical.TScrollbar", background=colors["control"],
                 troughcolor=colors["panel"], arrowcolor=colors["muted"],
             )
+            style.configure(
+                "Horizontal.TScrollbar", background=colors["control"],
+                troughcolor=colors["panel"], arrowcolor=colors["muted"],
+            )
+            if hasattr(self, "orders_tree") and self.orders_tree.winfo_exists():
+                self.orders_tree.tag_configure("open", foreground=colors["green_text"])
+                self.orders_tree.tag_configure("pending", foreground=colors["amber_text"])
+                self.orders_tree.tag_configure("waiting", foreground=colors["muted"])
             if hasattr(self, "activity_filter_menu"):
                 self.activity_filter_menu.configure(
                     bg=colors["panel"], fg=colors["text"],
@@ -2601,18 +3375,19 @@ class TelegramMonitor:
             return
 
     @staticmethod
-    def _field(parent, label, col, width=20, show=None):
-        cell = tk.Frame(parent, bg="#18212a")
-        cell.grid(row=0, column=col, rowspan=2, padx=(0, 8), sticky="nsew")
+    def _field(parent, label, col, width=20, show=None, pad_right=8):
+        cell = tk.Frame(parent, bg="#101817")
+        cell.grid(row=0, column=col, padx=(0, pad_right), sticky="nsew")
         tk.Label(
-            cell, text=label, bg="#18212a", fg="#9aa6b2",
+            cell, text=label, bg="#101817", fg="#93a89e",
             anchor="w", font=("Segoe UI", 8, "bold"),
-        ).pack(anchor="w")
+        ).pack(anchor="w", pady=(0, 3))
         field = tk.Entry(
-            cell, width=width, show=show, bg="#111820", fg="#e8edf2",
-            insertbackground="white", relief="flat", font=("Segoe UI", 9),
+            cell, width=width, show=show, bg="#0b1211", fg="#edf4ef",
+            insertbackground="#edf4ef", relief="flat", font=("Segoe UI", 9),
+            highlightthickness=1, highlightbackground="#243731",
         )
-        field.pack(fill="x", pady=(5, 0), ipady=6)
+        field.pack(fill="x", ipady=4)
         return field
 
     def _restore_login_template(self) -> None:
@@ -2649,6 +3424,10 @@ class TelegramMonitor:
 
     def _restore_control_bot_config(self) -> None:
         if load_control_bot_config is None:
+            self.control_status.configure(
+                text="El almacenamiento del bot de control no está disponible.",
+                fg="#ff7777",
+            )
             return
         try:
             self.control_config = load_control_bot_config()
@@ -2657,6 +3436,8 @@ class TelegramMonitor:
             return
         if self.control_config:
             self.control_status.configure(text="Bot de control guardado cifrado en este usuario de Windows.")
+        else:
+            self.control_status.configure(text="Bot de control no vinculado.", fg="#e0a34a")
 
     def _start_saved_control_bot(self) -> None:
         if not self.control_config:
@@ -2748,6 +3529,7 @@ class TelegramMonitor:
             authorized_user_id=authorized_user_id,
             pairing_code=pairing_code,
         )
+        self.control_health_alert_marker = None
         self.control_task = asyncio.run_coroutine_threadsafe(self.control_bot.run(), self.loop)
         self.control_bot_button.configure(text="DETENER Y DESVINCULAR")
         if pairing_code:
@@ -2763,6 +3545,56 @@ class TelegramMonitor:
             raise RuntimeError("No está disponible el almacenamiento cifrado de Windows.")
         save_control_bot_config(token, user_id)
         self.events.put(("control_paired", user_id))
+
+    def _refresh_control_bot_health(self) -> None:
+        control_config = getattr(self, "control_config", None)
+        bot = getattr(self, "control_bot", None)
+        task = getattr(self, "control_task", None)
+        status = getattr(self, "control_status", None)
+        if not control_config or bot is None or task is None or status is None:
+            return
+
+        if task.done():
+            marker = ("stopped", id(bot))
+            if self.control_health_alert_marker != marker:
+                log_event("telegram_control_task_stopped")
+                status.configure(
+                    text="El servicio del bot de control se detuvo. Revisa el error o reinténtalo.",
+                    fg="#ff7777",
+                )
+                button = getattr(self, "control_bot_button", None)
+                if button is not None:
+                    button.configure(text="REINTENTAR CONTROL")
+                self.control_health_alert_marker = marker
+            return
+
+        now = time.monotonic()
+        last_error = getattr(bot, "last_poll_error_at", None)
+        if last_error is not None and now - last_error <= CONTROL_POLL_STALE_SECONDS:
+            return
+        last_poll = (
+            getattr(bot, "last_poll_at", None)
+            or getattr(bot, "started_at", None)
+            or getattr(bot, "created_at", None)
+        )
+        if last_poll is not None and now - last_poll > CONTROL_POLL_STALE_SECONDS:
+            marker = ("stale", last_poll)
+            if self.control_health_alert_marker != marker:
+                log_event(
+                    "telegram_control_poll_stale",
+                    stale_seconds=int(now - last_poll),
+                )
+                status.configure(
+                    text=(
+                        "El sondeo del bot de control lleva más de "
+                        f"{int(CONTROL_POLL_STALE_SECONDS)} s sin responder. "
+                        "Puede haberse detenido o estar en conflicto."
+                    ),
+                    fg="#ff7777",
+                )
+                self.control_health_alert_marker = marker
+        else:
+            self.control_health_alert_marker = None
 
     def _dispatch_control_request(self, action: str, data: dict) -> concurrent.futures.Future:
         future: concurrent.futures.Future = concurrent.futures.Future()
@@ -3421,6 +4253,24 @@ class TelegramMonitor:
         if self.listener_active or not self.selected_dialogs:
             return
         self.telegram_update_lock = asyncio.Lock()
+        self.last_received_message_ids = {}
+        self.listener_health_errors = {}
+        baseline_failures = []
+        for dialog in self.selected_dialogs:
+            target_id = int(dialog.id)
+            try:
+                latest_messages = await self.client.get_messages(dialog, limit=1)
+                latest_message = latest_messages[0] if latest_messages else None
+                self.last_received_message_ids[target_id] = (
+                    int(latest_message.id) if latest_message else 0
+                )
+            except Exception as exc:
+                self.last_received_message_ids[target_id] = None
+                baseline_failures.append((
+                    dialog,
+                    f"No se pudo establecer el punto de control de Telegram para "
+                    f"{dialog.name}: {exc}",
+                ))
 
         def make_message_handler(dialog):
             target_id = int(dialog.id)
@@ -3743,8 +4593,18 @@ class TelegramMonitor:
                     self.events.put(("trade_status", result))
 
             async def on_message(event):
+                message = event.message
+                chat_id = int(event.chat_id or target_id)
+                self._record_received_message(chat_id, int(message.id))
                 async with self.telegram_update_lock:
-                    await process_message(event)
+                    try:
+                        await process_message(event)
+                    except Exception as exc:
+                        self._report_listener_warning(
+                            dialog,
+                            f"Telegram entregó un mensaje de {chat_name}, pero no "
+                            f"pudo procesarse: {exc}",
+                        )
 
             return on_message, process_message
 
@@ -3755,6 +4615,7 @@ class TelegramMonitor:
             self.client.add_event_handler(handler, events.NewMessage(chats=target_id))
 
             async def on_message_edited(event, expected_chat_id=target_id,
+                                        expected_dialog=dialog,
                                         process_message=process_dialog_message):
                 async with self.telegram_update_lock:
                     try:
@@ -3773,7 +4634,14 @@ class TelegramMonitor:
                              or _is_invalidation_text(event.message.message or ""))
                     )
                     if visionarios_edit:
-                        await process_message(event, is_edit=True)
+                        try:
+                            await process_message(event, is_edit=True)
+                        except Exception as exc:
+                            self._report_listener_warning(
+                                expected_dialog,
+                                f"No se pudo procesar una edición de "
+                                f"{expected_dialog.name}: {exc}",
+                            )
 
             self.edited_handlers[target_id] = on_message_edited
             self.client.add_event_handler(
@@ -3836,9 +4704,95 @@ class TelegramMonitor:
             self.events.put(("error", f"No se pudieron activar las actualizaciones de Telegram: {exc}"))
             return
         self.listener_active = True
+        self.listener_health_task = asyncio.create_task(
+            self._monitor_listener_health()
+        )
         if not self.mt5_monitor_task or self.mt5_monitor_task.done():
             self.mt5_monitor_task = asyncio.create_task(self._poll_market_tp_loop())
         self.events.put(("listening", [dialog.name for dialog in self.selected_dialogs]))
+        for dialog, message in baseline_failures:
+            self._report_listener_warning(dialog, message)
+
+    def _record_received_message(self, chat_id: int, message_id: int) -> None:
+        previous = self.last_received_message_ids.get(chat_id)
+        if previous is None or message_id > previous:
+            self.last_received_message_ids[chat_id] = message_id
+
+    def _report_listener_warning(self, dialog, message: str) -> None:
+        chat_id = int(dialog.id)
+        if self.listener_health_errors.get(chat_id) == message:
+            return
+        self.listener_health_errors[chat_id] = message
+        log_event(
+            "telegram_listener_health_warning",
+            chat_id=chat_id,
+            group=dialog.name,
+            error=message,
+        )
+        self.events.put(("listener_warning", message))
+
+    async def _check_listener_health(self) -> None:
+        for dialog in self.selected_dialogs:
+            chat_id = int(dialog.id)
+            try:
+                if not self.client.is_connected():
+                    raise ConnectionError("el cliente de Telegram está desconectado")
+                latest_messages = await self.client.get_messages(dialog, limit=1)
+                latest_message = latest_messages[0] if latest_messages else None
+                latest_id = int(latest_message.id) if latest_message else 0
+            except Exception as exc:
+                self._report_listener_warning(
+                    dialog,
+                    f"No se puede verificar la lectura de Telegram en "
+                    f"{dialog.name}: {exc}",
+                )
+                continue
+
+            if chat_id in self.listener_health_errors:
+                self.listener_health_errors.pop(chat_id, None)
+                self.events.put((
+                    "listener_recovered",
+                    f"Telegram vuelve a responder en {dialog.name}.",
+                ))
+
+            last_received_id = self.last_received_message_ids.get(chat_id)
+            if last_received_id is None:
+                self.last_received_message_ids[chat_id] = latest_id
+                self.events.put((
+                    "listener_warning",
+                    f"Telegram responde en {dialog.name}, pero no se pudo confirmar "
+                    "si hubo mensajes perdidos antes de recuperar la verificación.",
+                ))
+                continue
+            if latest_id <= last_received_id:
+                continue
+
+            await asyncio.sleep(3)
+            if self.last_received_message_ids.get(chat_id, 0) >= latest_id:
+                continue
+
+            warning = (
+                f"Telegram publicó un mensaje nuevo en {dialog.name}, pero OroTelegramV2 "
+                "no lo recibió. No se procesó automáticamente; revisa la lectura."
+            )
+            self.last_received_message_ids[chat_id] = latest_id
+            log_event(
+                "telegram_listener_missed_update",
+                chat_id=chat_id,
+                group=dialog.name,
+                latest_message_id=latest_id,
+                last_received_message_id=last_received_id,
+            )
+            self.events.put(("listener_warning", warning))
+
+    async def _monitor_listener_health(self) -> None:
+        try:
+            while self.listener_active:
+                await asyncio.sleep(LISTENER_HEALTH_INTERVAL_SECONDS)
+                if self.listener_active:
+                    await self._check_listener_health()
+        except asyncio.CancelledError:
+            raise
 
     async def _poll_market_tp_loop(self) -> None:
         while (self.listener_active
@@ -3856,6 +4810,10 @@ class TelegramMonitor:
         self.mt5_monitor_task = None
 
     async def _stop_listener(self) -> None:
+        health_task = getattr(self, "listener_health_task", None)
+        if health_task and not health_task.done():
+            health_task.cancel()
+        self.listener_health_task = None
         for task in self.pending_cancel_message_tasks.values():
             if not task.done():
                 task.cancel()
@@ -3899,8 +4857,8 @@ class TelegramMonitor:
                     qr_image.thumbnail((190, 190))
                     self.qr_image_ref = ImageTk.PhotoImage(qr_image)
                     self.qr_view.configure(image=self.qr_image_ref)
-                    self._select_panel_page(self.telegram_page)
-                    self.qr_view.pack(before=self.auth_panel, pady=(8, 8))
+                    self._select_panel_page(self.settings_page)
+                    self.qr_view.pack(before=self.settings_top_row, pady=(0, 10))
                     self.qr_button.configure(state="disabled", text="ESCANEA EL QR")
                     self.status.configure(text="En Telegram: Ajustes > Dispositivos > Vincular dispositivo; escanea y confirma.", fg="#e0a34a")
                 elif kind == "connected":
@@ -3944,6 +4902,10 @@ class TelegramMonitor:
                     self.group_listbox.configure(state="disabled")
                     self.listen_button.configure(text="DETENER LECTURA", bg="#8d3540")
                     self.status.configure(text=f"Leyendo: {', '.join(payload)}", fg="#57d99a")
+                elif kind == "listener_warning":
+                    self.status.configure(text=str(payload), fg="#ff7777")
+                elif kind == "listener_recovered":
+                    self.status.configure(text=str(payload), fg="#57d99a")
                 elif kind == "stopped":
                     self.listener_active = False
                     self.copy_armed = False
@@ -4059,8 +5021,20 @@ class TelegramMonitor:
                 elif kind == "history_error":
                     self.status.configure(text=str(payload), fg="#ff7777")
                 elif kind == "control_status":
-                    self.control_status.configure(text=str(payload), fg="#57d99a" if "vinculado" in str(payload).lower() or "conectado" in str(payload).lower() else "#e0a34a")
-                    if "detenido:" in str(payload).lower():
+                    status_text = str(payload)
+                    status_lower = status_text.lower()
+                    if "conectado" in status_lower or "vinculado" in status_lower:
+                        color = "#57d99a"
+                        self.control_health_alert_marker = None
+                    elif any(token in status_lower for token in (
+                        "error", "no se pudo", "rechazó", "detenido",
+                        "conflict", "sin respuesta", "no responde",
+                    )):
+                        color = "#ff7777"
+                    else:
+                        color = "#e0a34a"
+                    self.control_status.configure(text=status_text, fg=color)
+                    if "detenido:" in status_lower:
                         self.control_bot_button.configure(text="REINTENTAR CONTROL")
                 elif kind == "control_paired":
                     if self.control_config:
@@ -4085,6 +5059,7 @@ class TelegramMonitor:
         except queue.Empty:
             pass
         finally:
+            self._refresh_control_bot_health()
             self.root.after(150, self._drain_events)
 
     def _record_signal_history(

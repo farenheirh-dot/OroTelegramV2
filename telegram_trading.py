@@ -12,6 +12,8 @@ from pathlib import Path
 import threading
 import time
 
+from visionarios import PIPS_PER_PRICE_UNIT
+
 try:
     import MetaTrader5 as mt5
 except ImportError:
@@ -1498,6 +1500,93 @@ class TelegramTradeExecutor:
             + ", ".join(map(str, missing))
         )
 
+    def _realized_pips_by_position_ids(self, position_ids: list[int]) -> float:
+        identifiers = sorted({int(value) for value in position_ids})
+        if not identifiers:
+            raise RuntimeError("La secuencia no contiene identificadores de posición.")
+        if mt5 is None:
+            raise RuntimeError("MT5 no está disponible para consultar los pips realizados.")
+        side = str(self.state.get("side") or "").upper()
+        if side not in {"BUY", "SELL"}:
+            raise RuntimeError("No se conoce la dirección de la operación para calcular pips.")
+        direction = 1 if side == "BUY" else -1
+        orders = {}
+        for order in self.state.get("orders", []):
+            position_id = order.get("position_id")
+            if position_id is None:
+                position_id = order.get("ticket")
+            if position_id is not None:
+                orders[int(position_id)] = order
+        exit_entries = {
+            getattr(mt5, "DEAL_ENTRY_OUT", -1),
+            getattr(mt5, "DEAL_ENTRY_OUT_BY", -2),
+        }
+        entry_value = getattr(mt5, "DEAL_ENTRY_IN", 0)
+        pips_by_position = {}
+        for attempt in range(5):
+            for position_id in identifiers:
+                if position_id in pips_by_position:
+                    continue
+                order = orders.get(position_id)
+                if order is None:
+                    continue
+                deals = mt5.history_deals_get(position=position_id) or ()
+                exits = [
+                    deal for deal in deals
+                    if getattr(deal, "entry", None) in exit_entries
+                ]
+                if not exits:
+                    continue
+                entry_price = self._finite_price(order.get("entry_price"))
+                if entry_price is None:
+                    entries = [
+                        deal for deal in deals
+                        if getattr(deal, "entry", None) == entry_value
+                    ]
+                    entry_volume = math.fsum(
+                        float(getattr(deal, "volume", 0) or 0) for deal in entries
+                    )
+                    if entry_volume <= 0:
+                        continue
+                    entry_price = math.fsum(
+                        float(deal.price) * float(getattr(deal, "volume", 0) or 0)
+                        for deal in entries
+                    ) / entry_volume
+                exit_volume = math.fsum(
+                    float(getattr(deal, "volume", 0) or 0) for deal in exits
+                )
+                if exit_volume <= 0:
+                    continue
+                weighted_pips = math.fsum(
+                    (float(deal.price) - entry_price)
+                    * direction
+                    * PIPS_PER_PRICE_UNIT
+                    * float(getattr(deal, "volume", 0) or 0)
+                    for deal in exits
+                ) / exit_volume
+                if not math.isfinite(weighted_pips):
+                    raise RuntimeError(
+                        f"MT5 devolvió pips inválidos para la posición {position_id}."
+                    )
+                pips_by_position[position_id] = weighted_pips
+            if len(pips_by_position) == len(identifiers):
+                return math.fsum(pips_by_position.values())
+            if attempt < 4:
+                time.sleep(0.1)
+        missing = sorted(set(identifiers) - set(pips_by_position))
+        raise RuntimeError(
+            "MT5 todavía no muestra los precios de cierre para calcular pips: "
+            + ", ".join(map(str, missing))
+        )
+
+    @staticmethod
+    def _finite_price(value) -> float | None:
+        try:
+            price = float(value)
+        except (TypeError, ValueError):
+            return None
+        return price if math.isfinite(price) else None
+
     def _attach_profit_details(
         self, event: dict, closed_position_ids: list[int], sequence_closed: bool,
     ) -> None:
@@ -1512,28 +1601,38 @@ class TelegramTradeExecutor:
             profits = self._realized_gross_by_position_ids(position_ids)
         except (RuntimeError, TypeError, ValueError) as exc:
             event["pnl_error"] = str(exc)
-            return
+            if not sequence_closed:
+                return
+            profits = {}
         for order in self.state.get("orders", []):
             position_id = int(order.get("position_id", order["ticket"]))
             if (order.get("exit_kind") == "BE" and position_id in profits
                     and not event.get("preserve_actual_be_pnl")):
                 profits[position_id] = 0.0
-        event["closed_order_profit"] = round(
-            math.fsum(profits[position_id] for position_id in closed_ids), 2,
-        )
-        event["closed_order_profits_by_level"] = {
-            str(int(order.get("tp_level", 0))): round(
-                profits[int(order.get("position_id", order["ticket"]))], 2,
+        if profits:
+            event["closed_order_profit"] = round(
+                math.fsum(profits[position_id] for position_id in closed_ids), 2,
             )
-            for order in self.state.get("orders", [])
-            if int(order.get("position_id", order["ticket"])) in closed_ids
-            and int(order.get("position_id", order["ticket"])) in profits
-            and int(order.get("tp_level", 0)) in (2, 3)
-        }
+            event["closed_order_profits_by_level"] = {
+                str(int(order.get("tp_level", 0))): round(
+                    profits[int(order.get("position_id", order["ticket"]))], 2,
+                )
+                for order in self.state.get("orders", [])
+                if int(order.get("position_id", order["ticket"])) in closed_ids
+                and int(order.get("position_id", order["ticket"])) in profits
+                and int(order.get("tp_level", 0)) in (2, 3)
+            }
         event["currency"] = str(self.state.get("currency") or "")
         if sequence_closed:
-            event["gross_profit"] = round(math.fsum(profits.values()), 2)
             event["closed_at"] = datetime.now(timezone.utc).isoformat()
+            if profits:
+                event["gross_profit"] = round(math.fsum(profits.values()), 2)
+            try:
+                event["realized_pips"] = round(
+                    self._realized_pips_by_position_ids(position_ids), 4,
+                )
+            except (RuntimeError, TypeError, ValueError) as exc:
+                event["pips_error"] = str(exc)
 
     def _final_breakeven_stage(self) -> int:
         stage = int(self.state.get("stage", 0))

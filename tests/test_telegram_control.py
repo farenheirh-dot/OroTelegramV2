@@ -29,6 +29,24 @@ class TelegramControlBotTests(unittest.TestCase):
         self.assertFalse(bot._is_authorized(123, -100123))
         self.assertFalse(bot._is_authorized(None, 123))
 
+    def test_visionarios_reentry_be_notification_shows_its_100_pip_target(self):
+        lines = TelegramControlBot._format_visionarios_level_block(
+            {"side": "BUY", "currency": "USD"},
+            {
+                "stage": "reentry",
+                "entry_price": 3980,
+                "signal_tp": 4000,
+                "reentry_tp": 3990,
+                "tp": 3990,
+                "tp_active": True,
+                "be_done": True,
+            },
+        )
+
+        self.assertTrue(any("TP reentrada" in line and "3990" in line for line in lines))
+        self.assertTrue(any("(+100)" in line for line in lines))
+        self.assertFalse(any("4000" in line for line in lines))
+
     def test_pairing_binds_the_private_user_after_valid_code(self):
         import asyncio
 
@@ -82,6 +100,52 @@ class TelegramControlBotTests(unittest.TestCase):
         confirmation = bot._new_confirmation("stop_listener")
         with patch("telegram_control.time.monotonic", return_value=time.monotonic() + 61):
             self.assertFalse(bot._consume_confirmation("stop_listener", confirmation))
+
+
+class ControlBotPollingHealthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_run_tracks_poll_health_and_callback_receipt(self):
+        bot = TelegramControlBot(
+            token="12345:abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNO",
+            dispatch=lambda _action, _data: None,
+            on_status=lambda _status: None,
+            on_paired=lambda _token, _user_id: None,
+            authorized_user_id=123,
+        )
+        statuses = []
+        bot.on_status = statuses.append
+
+        async def fake_api(method, payload=None):
+            if method == "getMe":
+                return {}
+            if payload.get("timeout") == 0:
+                return []
+            bot.running = False
+            return [{
+                "update_id": 1,
+                "callback_query": {"id": "callback-1"},
+            }]
+
+        async def no_op():
+            return None
+
+        bot._api = fake_api
+        bot._daily_report_loop = no_op
+        bot._live_update_loop = no_op
+        bot._handle_update = AsyncMock()
+
+        with patch("telegram_control.log_event") as log_event:
+            await bot.run()
+
+        self.assertIsNotNone(bot.last_poll_at)
+        self.assertIsNotNone(bot.last_update_at)
+        self.assertTrue(any("sondeo" in status for status in statuses))
+        self.assertTrue(any("botón del menú" in status for status in statuses))
+        log_event.assert_any_call("telegram_control_poll", updates_count=1)
+        log_event.assert_any_call(
+            "telegram_control_update_received",
+            update_type="callback_query",
+            update_id=1,
+        )
 
 
 class TelegramControlFlowTests(unittest.IsolatedAsyncioTestCase):

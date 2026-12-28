@@ -20,3 +20,7 @@ telegram_control.dpapi
 **/build/
 local.properties
 *.apk
+OroTradeWidget/bridge/access.token
+OroTradeWidget/bridge/cloudflared.exe
+OroTradeWidget/.kotlin/
+mt5_other_pc_2026-12-24/
