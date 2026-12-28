@@ -18,6 +18,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 import uuid
 
+from diagnostics import log_event
 from sticker_actions import save_sticker_action
 from trade_history import format_history_timestamp
 
@@ -26,6 +27,7 @@ APP_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2"
 MEDIA_DIR = APP_DIR / "media"
 MAX_STICKER_BYTES = 20 * 1024 * 1024
 GROUPS_PER_PAGE = 10
+CONTROL_POLL_STALE_SECONDS = 50.0
 DAILY_REPORT_STATE_FILE = APP_DIR / "daily_report_state.json"
 LIVE_TRACKING_SETTINGS_FILE = APP_DIR / "live_tracking_settings.json"
 LIVE_TRACKERS_FILE = APP_DIR / "live_tracking_messages.json"
@@ -59,6 +61,12 @@ class TelegramControlBot:
         self._live_update_interval = self._load_live_update_interval()
         self._live_update_task: asyncio.Task | None = None
         self.running = False
+        self.created_at = time.monotonic()
+        self.started_at: float | None = None
+        self.last_poll_at: float | None = None
+        self.last_poll_error_at: float | None = None
+        self.last_poll_error: str | None = None
+        self.last_update_at: float | None = None
 
     @staticmethod
     def _load_live_update_interval() -> int:
@@ -129,8 +137,13 @@ class TelegramControlBot:
     async def _api(self, method: str, payload: dict | None = None):
         return await asyncio.to_thread(self._api_call, method, payload)
 
+    def _safe_error_text(self, error: Exception) -> str:
+        message = str(error)
+        return message.replace(self.token, "[token redacted]") if self.token else message
+
     async def run(self) -> None:
         self.running = True
+        self.started_at = time.monotonic()
         daily_report_task = None
         self.on_status("Conectando el control remoto con Telegram…")
         try:
@@ -158,23 +171,78 @@ class TelegramControlBot:
                     if self.offset is not None:
                         payload["offset"] = self.offset
                     updates = await self._api("getUpdates", payload)
+                    self.last_poll_at = time.monotonic()
+                    self.last_poll_error_at = None
+                    self.last_poll_error = None
+                    log_event("telegram_control_poll", updates_count=len(updates))
+                    poll_time = datetime.now().astimezone().strftime("%H:%M:%S")
+                    if self.pairing_code:
+                        self.on_status(
+                            "Control remoto conectado · sondeo "
+                            f"{poll_time} · envía /pair {self.pairing_code} "
+                            "en el chat privado del bot."
+                        )
+                    else:
+                        self.on_status(
+                            f"Control remoto conectado · último sondeo {poll_time}."
+                        )
                     for update in updates:
                         self.offset = int(update["update_id"]) + 1
+                        self.last_update_at = time.monotonic()
+                        update_type = (
+                            "callback_query"
+                            if "callback_query" in update
+                            else "message"
+                        )
+                        log_event(
+                            "telegram_control_update_received",
+                            update_type=update_type,
+                            update_id=int(update["update_id"]),
+                        )
+                        update_kind = (
+                            "un botón del menú"
+                            if update_type == "callback_query"
+                            else "un mensaje"
+                        )
+                        update_time = datetime.now().astimezone().strftime("%H:%M:%S")
+                        self.on_status(
+                            "Control remoto conectado · Telegram entregó "
+                            f"{update_kind} a las {update_time}."
+                        )
                         try:
                             await self._handle_update(update)
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            self.on_status(f"Error procesando una acción del control remoto: {exc}")
+                            error = self._safe_error_text(exc)
+                            log_event(
+                                "telegram_control_update_error",
+                                update_type=update_type,
+                                update_id=int(update["update_id"]),
+                                error=error,
+                            )
+                            self.on_status(
+                                f"Error procesando una acción del control remoto: {error}"
+                            )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    self.on_status(f"Control remoto: {exc}")
+                    self.last_poll_error_at = time.monotonic()
+                    error = self._safe_error_text(exc)
+                    if error != self.last_poll_error:
+                        log_event("telegram_control_poll_error", error=error)
+                    self.last_poll_error = error
+                    self.on_status(f"Control remoto: {error}")
                     await asyncio.sleep(4)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.on_status(f"Control remoto detenido: {exc}")
+            self.last_poll_error_at = time.monotonic()
+            error = self._safe_error_text(exc)
+            if error != self.last_poll_error:
+                log_event("telegram_control_poll_error", error=error)
+            self.last_poll_error = error
+            self.on_status(f"Control remoto detenido: {error}")
         finally:
             self.running = False
             if daily_report_task:
@@ -1356,14 +1424,25 @@ class TelegramControlBot:
         sign = 1.0 if side == "BUY" else -1.0
         lines = [f"📍 <b>Entrada</b>: {entry:g}"]
 
-        target = leg.get("signal_tp", leg.get("tp"))
+        reentry_tp_active = (
+            str(leg.get("stage") or "").casefold() == "reentry"
+            and leg.get("be_done") and leg.get("reentry_tp") is not None
+        )
+        target = (
+            leg.get("reentry_tp") if reentry_tp_active
+            else leg.get("signal_tp", leg.get("tp"))
+        )
         if target is not None:
             target = float(target)
             pips = ((target - entry) if side == "BUY" else (entry - target)) * 10
             suffix = cls._visionarios_result_suffix(leg.get("tp_profit_est"), pips, currency)
-            label = tp_name if leg.get("tp_active", leg.get("tp") is not None) else f"{tp_name} señal"
+            label = (
+                "TP reentrada" if reentry_tp_active
+                else tp_name if leg.get("tp_active", leg.get("tp") is not None)
+                else f"{tp_name} señal"
+            )
             lines.append(f"├ 🎯 <b>{label}</b>: {target:g}{suffix}")
-            if not leg.get("tp_active", leg.get("tp") is not None):
+            if not reentry_tp_active and not leg.get("tp_active", leg.get("tp") is not None):
                 lines[-1] += " <i>(retirado de MT5)</i>"
         else:
             lines.append(f"├ 🎯 <b>{tp_name}</b>: Pendiente")

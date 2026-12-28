@@ -319,6 +319,26 @@ class TelegramTradingGuardTests(unittest.TestCase):
 
         self.assertEqual(profit, {45: 10.0})
 
+    def test_mt5_pip_reader_volume_weights_partial_exit_prices(self):
+        self.executor.state = {
+            "side": "BUY",
+            "orders": [{"ticket": 45, "position_id": 45, "entry_price": 3500.0}],
+        }
+        fake_mt5 = Mock()
+        fake_mt5.DEAL_ENTRY_IN = 0
+        fake_mt5.DEAL_ENTRY_OUT = 1
+        fake_mt5.DEAL_ENTRY_OUT_BY = 2
+        fake_mt5.history_deals_get.return_value = [
+            SimpleNamespace(entry=0, price=3500.0, volume=0.02),
+            SimpleNamespace(entry=1, price=3501.0, volume=0.01),
+            SimpleNamespace(entry=1, price=3502.0, volume=0.01),
+        ]
+
+        with patch("telegram_trading.mt5", fake_mt5):
+            pips = self.executor._realized_pips_by_position_ids([45])
+
+        self.assertAlmostEqual(pips, 15.0)
+
     def test_breakeven_profit_is_zero_in_the_sequence_total(self):
         self.executor.state = {
             "currency": "USD",

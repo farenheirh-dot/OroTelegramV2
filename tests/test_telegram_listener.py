@@ -169,6 +169,8 @@ class ListenerStartupTests(unittest.IsolatedAsyncioTestCase):
             self.fail = fail
             self.handlers = []
             self.update_requests = []
+            self.latest_message_id = 1
+            self.connected = True
 
         def add_event_handler(self, handler, builder):
             self.handlers.append((handler, builder))
@@ -183,6 +185,13 @@ class ListenerStartupTests(unittest.IsolatedAsyncioTestCase):
             if self.fail:
                 raise OSError("connection lost")
 
+        def is_connected(self):
+            return self.connected
+
+        async def get_messages(self, _dialog, limit):
+            assert limit == 1
+            return [SimpleNamespace(id=self.latest_message_id)]
+
     def create_monitor(self, client):
         monitor = TelegramMonitor.__new__(TelegramMonitor)
         monitor.listener_active = False
@@ -192,6 +201,12 @@ class ListenerStartupTests(unittest.IsolatedAsyncioTestCase):
         monitor.pending_cancel_message_tasks = {}
         monitor.pending_cancel_message_deadlines = {}
         monitor.pending_cancel_message_targets = {}
+        monitor.edited_handlers = {}
+        monitor.deletion_handler = None
+        monitor.listener_health_task = None
+        monitor.last_received_message_ids = {}
+        monitor.listener_health_errors = {}
+        monitor.mt5_monitor_task = None
         monitor.events = queue.Queue()
         monitor._poll_market_tp_loop = lambda: asyncio.sleep(0)
         return monitor
@@ -205,6 +220,23 @@ class ListenerStartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.update_requests, [True])
         self.assertTrue(monitor.listener_active)
         self.assertEqual(monitor.events.get_nowait(), ("listening", ["Test group"]))
+
+    async def test_health_check_warns_when_a_new_message_was_not_delivered(self):
+        client = self.FakeClient()
+        client.latest_message_id = 2
+        monitor = self.create_monitor(client)
+        monitor.last_received_message_ids[-1001] = 1
+
+        with (
+            patch("telegram_listener.asyncio.sleep", new=AsyncMock()),
+            patch("telegram_listener.log_event"),
+        ):
+            await monitor._check_listener_health()
+
+        kind, message = monitor.events.get_nowait()
+        self.assertEqual(kind, "listener_warning")
+        self.assertIn("no lo recibió", message)
+        self.assertEqual(monitor.last_received_message_ids[-1001], 2)
 
     async def test_listener_reports_update_subscription_failure(self):
         client = self.FakeClient(fail=True)
@@ -243,6 +275,61 @@ class ActivityRenderingTests(unittest.TestCase):
         monitor.message_data = []
         monitor.root = SimpleNamespace(after=lambda *_args: None)
         return monitor
+
+    def test_listener_warning_is_shown_in_the_status(self):
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        monitor.events = queue.Queue()
+        monitor.events.put(("listener_warning", "Telegram no está entregando mensajes"))
+        monitor.status = Mock()
+        monitor.root = SimpleNamespace(after=lambda *_args: None)
+
+        monitor._drain_events()
+
+        monitor.status.configure.assert_called_once_with(
+            text="Telegram no está entregando mensajes",
+            fg="#ff7777",
+        )
+
+    def test_control_bot_stale_poll_is_shown_in_red(self):
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        monitor.control_config = {"authorized_user_id": 123}
+        monitor.control_bot = SimpleNamespace(
+            created_at=10.0,
+            started_at=10.0,
+            last_poll_at=10.0,
+            last_poll_error_at=None,
+        )
+        monitor.control_task = Mock()
+        monitor.control_task.done.return_value = False
+        monitor.control_status = Mock()
+        monitor.control_health_alert_marker = None
+
+        with (
+            patch("telegram_listener.time.monotonic", return_value=61.0),
+            patch("telegram_listener.log_event") as log_event,
+        ):
+            monitor._refresh_control_bot_health()
+
+        monitor.control_status.configure.assert_called_once()
+        args = monitor.control_status.configure.call_args.kwargs
+        self.assertIn("sondeo del bot de control", args["text"])
+        self.assertEqual(args["fg"], "#ff7777")
+        log_event.assert_called_once_with(
+            "telegram_control_poll_stale",
+            stale_seconds=51,
+        )
+
+    def test_missing_control_bot_config_is_not_left_blank(self):
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        monitor.control_status = Mock()
+
+        with patch("telegram_listener.load_control_bot_config", return_value=None):
+            monitor._restore_control_bot_config()
+
+        monitor.control_status.configure.assert_called_once_with(
+            text="Bot de control no vinculado.",
+            fg="#e0a34a",
+        )
 
     def test_text_activity_omits_empty_image_option(self):
         monitor = self.create_monitor({
