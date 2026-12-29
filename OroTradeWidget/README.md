@@ -9,6 +9,7 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 - Tras BE +3, conserva el TP original como referencia y oculta el precio de entrada. Al activar Crucero con piso +90, cambia a un medidor dinámico mercado–piso y muestra los pips de distancia.
 - Diseño Oro Obsidiana en la app, historial, widgets y notificaciones: tipografía sans, cifras tabulares, tarjetas degradadas y cifras/barra animadas dentro de la app.
 - Icono adaptativo a color, símbolo de marca en el encabezado y silueta monocromática optimizada para el icono pequeño de notificación.
+- Animación breve del logo al iniciar la app, reproducida una sola vez y omisible con un toque.
 - Estado en vivo, sin conexión o con datos desactualizados; el signo y el color indican la dirección del P/L.
 - Personalización del fondo de los dos widgets y la notificación, con paletas Obsidiana, Esmeralda, Oro y Claro, color libre, transparencia y contraste automático.
 - Notificación compacta y expandida, con fase, P/L, cotización, entrada y niveles de protección; configurada para mostrar el contenido en la pantalla bloqueada cuando HiOS lo permite.

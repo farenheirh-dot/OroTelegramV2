@@ -103,6 +103,21 @@ class MainActivity : Activity() {
         }
         findViewById<Button>(R.id.config_button).setOnClickListener { showConnectionSettings() }
         renderSaved()
+        if (savedInstanceState == null) showStartupAnimation()
+    }
+
+    private fun showStartupAnimation() {
+        val content = findViewById<ViewGroup>(android.R.id.content)
+        lateinit var splash: GifSplashView
+        splash = GifSplashView(this) {
+            splash.animate().alpha(0f).setDuration(180).withEndAction {
+                content.removeView(splash)
+            }.start()
+        }
+        content.addView(
+            splash,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
+        )
     }
 
     override fun onStart() {
