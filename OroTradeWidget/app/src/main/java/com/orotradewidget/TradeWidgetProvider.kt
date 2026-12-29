@@ -19,7 +19,7 @@ class TradeWidgetProvider : AppWidgetProvider() {
     companion object {
         private const val COMPACT_HEIGHT_DP = 62
         private const val OFFLINE_HEIGHT_DP = 76
-        private const val ACTIVE_HEIGHT_DP = 158
+        private const val ACTIVE_HEIGHT_DP = 156
 
         fun refreshAll(context: Context) {
             val manager = AppWidgetManager.getInstance(context)
@@ -76,7 +76,7 @@ class TradeWidgetProvider : AppWidgetProvider() {
                 views.setTextColor(R.id.widget_subtitle, palette.secondary)
                 views.setTextColor(R.id.widget_profit, palette.primary)
                 views.setTextColor(R.id.widget_pips, palette.secondary)
-                views.setTextColor(R.id.widget_entry, palette.secondary)
+                views.setTextColor(R.id.widget_entry, palette.accent)
                 views.setTextColor(R.id.widget_sl, palette.negative)
                 views.setTextColor(R.id.widget_tp, palette.accent)
                 views.setTextColor(R.id.widget_market, palette.secondary)
@@ -84,6 +84,12 @@ class TradeWidgetProvider : AppWidgetProvider() {
                 if (!connected) {
                     views.setTextViewText(R.id.widget_side, "OroTelegram")
                     views.setTextViewText(R.id.widget_live, "SIN CONEXIÓN")
+                    views.setInt(
+                        R.id.widget_live,
+                        "setBackgroundResource",
+                        R.drawable.phase_pill_red,
+                    )
+                    views.setTextColor(R.id.widget_live, palette.negative)
                     views.setTextViewText(
                         R.id.widget_subtitle,
                         root.optString(
@@ -98,7 +104,13 @@ class TradeWidgetProvider : AppWidgetProvider() {
                     setOperationDetailsVisible(views, false)
                 } else if (trade == null) {
                     views.setTextViewText(R.id.widget_side, "OroTelegram")
-                    views.setTextViewText(R.id.widget_live, "EN VIVO")
+                    views.setTextViewText(R.id.widget_live, "EN ESPERA")
+                    views.setInt(
+                        R.id.widget_live,
+                        "setBackgroundResource",
+                        R.drawable.phase_pill_green,
+                    )
+                    views.setTextColor(R.id.widget_live, palette.positive)
                     views.setTextViewText(
                         R.id.widget_subtitle,
                         "Sin operaciones · en espera",
@@ -111,10 +123,19 @@ class TradeWidgetProvider : AppWidgetProvider() {
                         R.id.widget_side,
                         trade.symbol + if (more > 0) " · +$more" else "",
                     )
-                    views.setTextViewText(R.id.widget_live, "EN VIVO")
+                    views.setTextViewText(R.id.widget_live, trade.phaseText())
+                    views.setInt(
+                        R.id.widget_live,
+                        "setBackgroundResource",
+                        WidgetAppearance.phaseBackgroundResource(trade),
+                    )
+                    views.setTextColor(
+                        R.id.widget_live,
+                        WidgetAppearance.phaseTextColor(trade, palette),
+                    )
                     views.setTextViewText(
                         R.id.widget_subtitle,
-                        "${trade.side} · ${trade.phaseText()} · ${trade.volume} lotes",
+                        "${trade.side} · ${trade.volume.volumeText()}",
                     )
                     val currency = root.optString("currency", "USD")
                     val profitText = trade.profit.moneyWithCurrency(currency)
@@ -133,7 +154,7 @@ class TradeWidgetProvider : AppWidgetProvider() {
                         R.id.widget_profit,
                         "$profitText, $pipsText",
                     )
-                    views.setTextViewText(R.id.widget_entry, trade.entryText())
+                    views.setTextViewText(R.id.widget_entry, trade.formatPrice(trade.entry))
                     views.setViewVisibility(
                         R.id.widget_entry,
                         if (trade.showEntry) View.VISIBLE else View.GONE,
@@ -141,22 +162,36 @@ class TradeWidgetProvider : AppWidgetProvider() {
                     views.setTextViewText(R.id.widget_sl, trade.stopText())
                     views.setTextColor(
                         R.id.widget_sl,
-                        if (trade.phase == "cruise" || trade.phase == "protected") {
-                            palette.positive
-                        } else {
-                            palette.negative
+                        when {
+                            trade.isPending || trade.phase == "protected" -> palette.accent
+                            trade.phase == "cruise" -> palette.positive
+                            else -> palette.negative
                         },
                     )
                     views.setTextViewText(R.id.widget_tp, trade.targetText())
-                    views.setTextColor(
-                        R.id.widget_tp,
-                        if (trade.phase == "cruise") palette.secondary else palette.accent,
-                    )
+                    views.setTextColor(R.id.widget_tp, when {
+                        trade.isPending -> palette.primary
+                        trade.phase == "protected" -> palette.positive
+                        else -> palette.accent
+                    })
                     views.setViewVisibility(
                         R.id.widget_tp,
                         if (trade.phase == "cruise") View.GONE else View.VISIBLE,
                     )
                     views.setTextViewText(R.id.widget_market, trade.marketText())
+                    views.setTextColor(
+                        R.id.widget_market,
+                        if (trade.isPending) palette.accent
+                        else if (trade.profit >= 0) palette.positive else palette.negative,
+                    )
+                    views.setTextViewText(
+                        R.id.widget_cruise_gap,
+                        "${"%.1f".format(java.util.Locale.US, trade.gapPips)} pips del TP Trailing",
+                    )
+                    views.setViewVisibility(
+                        R.id.widget_cruise_gap,
+                        if (trade.phase == "cruise") View.VISIBLE else View.GONE,
+                    )
                     views.setImageViewBitmap(
                         R.id.widget_line,
                         TradeLineRenderer.render(context, trade, backgroundColor),
@@ -185,6 +220,7 @@ class TradeWidgetProvider : AppWidgetProvider() {
             views.setViewVisibility(R.id.widget_line, visibility)
             views.setViewVisibility(R.id.widget_levels, visibility)
             views.setViewVisibility(R.id.widget_market, visibility)
+            if (!visible) views.setViewVisibility(R.id.widget_cruise_gap, View.GONE)
         }
     }
 }

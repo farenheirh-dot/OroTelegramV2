@@ -18,7 +18,9 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -30,13 +32,29 @@ import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
+    private data class TradeCardViews(
+        val profit: TextView,
+        val pips: TextView,
+        val market: TextView,
+        val line: ImageView,
+    )
+
     private lateinit var status: TextView
+    private lateinit var statusBadge: TextView
+    private lateinit var freshness: TextView
     private lateinit var list: LinearLayout
-    private val lastProfits = mutableMapOf<String, Double>()
+    private lateinit var openSummary: TextView
+    private lateinit var pendingSummary: TextView
+    private lateinit var profitSummary: TextView
+    private val lastTrades = mutableMapOf<String, Trade>()
     private val profitAnimators = mutableMapOf<String, ValueAnimator>()
+    private var lastTotalProfit: Double? = null
+    private var summaryAnimator: ValueAnimator? = null
     private val updateExecutor = Executors.newSingleThreadExecutor()
     private var pendingInstall: File? = null
     private lateinit var updateButton: Button
@@ -49,9 +67,14 @@ class MainActivity : Activity() {
         setContentView(R.layout.activity_main)
         val prefs = getSharedPreferences(MonitorService.PREFS, MODE_PRIVATE)
         status = findViewById(R.id.status_text)
+        statusBadge = findViewById(R.id.status_badge)
+        freshness = findViewById(R.id.freshness_text)
         list = findViewById(R.id.trades_container)
+        openSummary = findViewById(R.id.summary_open)
+        pendingSummary = findViewById(R.id.summary_pending)
+        profitSummary = findViewById(R.id.summary_profit)
         updateButton = findViewById(R.id.update_button)
-        findViewById<TextView>(R.id.version_text).text = "Versión ${BuildConfig.VERSION_NAME}"
+        findViewById<TextView>(R.id.version_text).text = "v${BuildConfig.VERSION_NAME} · Solo lectura"
         updateButton.setOnClickListener { checkForUpdate() }
         findViewById<Button>(R.id.history_button).setOnClickListener {
             startActivity(Intent(this, HistoryActivity::class.java))
@@ -70,7 +93,14 @@ class MainActivity : Activity() {
                 requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 42)
             } else startMonitor()
         }
-        findViewById<Button>(R.id.stop_button).setOnClickListener { stopService(Intent(this, MonitorService::class.java)); status.text = "Seguimiento detenido" }
+        findViewById<Button>(R.id.stop_button).setOnClickListener {
+            stopService(Intent(this, MonitorService::class.java))
+            status.text = "Seguimiento detenido"
+            statusBadge.text = "● DETENIDO"
+            statusBadge.setTextColor(0xFFE5BF69.toInt())
+            statusBadge.background = getDrawable(R.drawable.phase_badge_gold)
+            freshness.text = "Sin lectura activa"
+        }
         findViewById<Button>(R.id.config_button).setOnClickListener { showConnectionSettings() }
         renderSaved()
     }
@@ -86,6 +116,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         profitAnimators.values.forEach { it.cancel() }
         profitAnimators.clear()
+        summaryAnimator?.cancel()
+        summaryAnimator = null
         updateExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -109,81 +141,392 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(Intent(this, MonitorService::class.java).setAction(MonitorService.ACTION_START))
         else startService(Intent(this, MonitorService::class.java).setAction(MonitorService.ACTION_START))
         status.text = "Conectando con MT5…"
+        statusBadge.text = "● CONECTANDO"
+        statusBadge.setTextColor(0xFFE5BF69.toInt())
+        statusBadge.background = getDrawable(R.drawable.phase_badge_gold)
     }
 
     private fun renderSaved() {
         val raw = getSharedPreferences(MonitorService.PREFS, MODE_PRIVATE).getString(MonitorService.SNAPSHOT, "") ?: ""
         val root = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
-        if (root.length() == 0) return
-        status.text = when {
-            !root.optBoolean("ok", false) -> root.optString("error", "Sin conexión")
-            !WidgetAppearance.isSnapshotFresh(root) -> "MT5 · datos desactualizados; comprobando conexión…"
-            else -> "MT5 en vivo · cuenta ${root.optString("account")} · actualizado ${root.optString("updated")}"
+        val hasSnapshot = root.length() > 0
+        val ok = root.optBoolean("ok", false)
+        val connected = ok && WidgetAppearance.isSnapshotFresh(root)
+        val receivedAt = root.optLong("received_at_ms", 0L)
+        val ageSeconds = if (receivedAt > 0L) {
+            ((System.currentTimeMillis() - receivedAt).coerceAtLeast(0L) / 1000L).toInt()
+        } else {
+            0
         }
+        when {
+            connected -> {
+                statusBadge.text = "● EN VIVO"
+                statusBadge.setTextColor(0xFF50DEA0.toInt())
+                statusBadge.background = getDrawable(R.drawable.phase_badge_green)
+                freshness.text = "Cada 3 s · hace ${ageSeconds}s"
+                status.text = "MT5 · cuenta ${root.optString("account", "—")} · actualizado ${root.optString("updated", "—")}"
+            }
+            hasSnapshot && ok -> {
+                statusBadge.text = "● DATOS DESACTUALIZADOS"
+                statusBadge.setTextColor(0xFFE5BF69.toInt())
+                statusBadge.background = getDrawable(R.drawable.phase_badge_gold)
+                freshness.text = "Comprobando conexión…"
+                status.text = "MT5 no ha enviado una lectura reciente."
+            }
+            hasSnapshot -> {
+                statusBadge.text = "● SIN CONEXIÓN"
+                statusBadge.setTextColor(0xFFF07886.toInt())
+                statusBadge.background = getDrawable(R.drawable.phase_badge_red)
+                freshness.text = "Esperando datos"
+                status.text = root.optString("error", "Sin conexión con el PC")
+            }
+            else -> {
+                statusBadge.text = "● SIN CONEXIÓN"
+                statusBadge.setTextColor(0xFFF07886.toInt())
+                statusBadge.background = getDrawable(R.drawable.phase_badge_red)
+                freshness.text = "Esperando datos"
+                status.text = "Configura la conexión desde ⚙."
+            }
+        }
+
         list.removeAllViews()
-        val trades = root.optJSONArray("trades") ?: JSONArray()
+        val tradeArray = if (connected) root.optJSONArray("trades") ?: JSONArray() else JSONArray()
+        val trades = mutableListOf<Trade>()
+        for (i in 0 until tradeArray.length()) {
+            val item = tradeArray.optJSONObject(i) ?: continue
+            trades += Trade.fromJson(item)
+        }
         val currency = root.optString("currency", "USD")
         val activeTickets = mutableSetOf<String>()
-        if (trades.length() == 0 && root.optBoolean("ok", false)) {
-            val empty = TextView(this); empty.text = "No hay operaciones ni órdenes pendientes."; empty.setTextColor(0xFFB4ADC3.toInt()); empty.textSize = 15f; empty.setPadding(4, 14, 4, 14); list.addView(empty)
+        val pendingCount = trades.count { it.isPending }
+        val openTrades = trades.filterNot { it.isPending }
+        openSummary.text = String.format(Locale.US, "%02d", openTrades.size)
+        pendingSummary.text = String.format(Locale.US, "%02d", pendingCount)
+        val totalProfit = openTrades.sumOf { it.profit }
+        val previousTotalProfit = lastTotalProfit
+        if (previousTotalProfit == null) {
+            profitSummary.text = totalProfit.moneyWithCurrency(currency)
+            profitSummary.setTextColor(tradeToneForProfit(totalProfit))
+        } else if (previousTotalProfit != totalProfit) {
+            animateSummaryProfit(previousTotalProfit, totalProfit, currency)
         }
-        for (i in 0 until trades.length()) {
-            val t = Trade.fromJson(trades.getJSONObject(i))
+        lastTotalProfit = totalProfit
+
+        if (trades.isEmpty()) {
+            val emptyText = if (connected) {
+                "No hay operaciones ni órdenes pendientes."
+            } else {
+                "Las operaciones aparecerán aquí cuando MT5 vuelva a conectarse."
+            }
+            val empty = TextView(this).apply {
+                text = emptyText
+                setTextColor(0xFF93A89E.toInt())
+                textSize = 13f
+                setPadding(dp(14), dp(15), dp(14), dp(15))
+                background = getDrawable(R.drawable.card_bg)
+            }
+            list.addView(empty)
+        }
+
+        for (t in trades) {
             activeTickets.add(t.ticket)
-            val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(16, 14, 16, 14); background = getDrawable(R.drawable.card_bg) }
-            val heading = TextView(this).apply { text = "${t.side} · ${t.symbol} · ${t.phaseText()} · ${t.status}"; setTextColor(0xFFF5F1FF.toInt()); textSize = 16f; setTypeface(null, android.graphics.Typeface.BOLD) }
-            val previousProfit = lastProfits.put(t.ticket, t.profit)
-            val initialProfit = previousProfit ?: t.profit
-            val detail = TextView(this).apply {
-                text = "${t.volume} lotes  ·  ${initialProfit.moneyText()} $currency ${t.profitTrendArrow()}"
-                contentDescription = "${t.volume} lotes · ${initialProfit.moneyText()} $currency · ${t.profitTrendDescription()}"
-                setTextColor(if (initialProfit >= 0) 0xFF49E3A0.toInt() else 0xFFFF7894.toInt())
-                textSize = 14f
-                setPadding(0, 7, 0, 0)
+            val previous = lastTrades[t.ticket]
+            val card = createTradeCard(t, currency)
+            val params = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { bottomMargin = dp(10) }
+            list.addView(card.first, params)
+            if (previous != null) {
+                animateTrade(t.ticket, card.second, previous, t, currency)
             }
-            val line = ImageView(this).apply { setImageBitmap(TradeLineRenderer.render(this@MainActivity, t)); layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (24 * resources.displayMetrics.density).toInt()).apply { topMargin = 10 } }
-            val levels = TextView(this).apply {
-                val entryLine = if (t.showEntry) "Entrada ${t.formatPrice(t.entry)}     " else ""
-                val targetLine = if (t.phase == "cruise") "" else "\n${t.targetText()}"
-                text = "${t.stopText()}     $entryLine${t.marketText()}$targetLine"
-                setTextColor(0xFFC8C2D7.toInt()); textSize = 13f; setPadding(0, 7, 0, 0)
-            }
-            card.addView(heading); card.addView(detail); card.addView(line); card.addView(levels)
-            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT); lp.bottomMargin = (12 * resources.displayMetrics.density).toInt(); list.addView(card, lp)
-            if (previousProfit != null && previousProfit != t.profit) {
-                animateProfit(t.ticket, detail, previousProfit, t.profit, currency, t.volume, t.profitTrend)
-            }
+            lastTrades[t.ticket] = t
         }
-        lastProfits.keys.retainAll(activeTickets)
+        val removedTickets = profitAnimators.keys.filterNot(activeTickets::contains)
+        removedTickets.forEach { profitAnimators.remove(it)?.cancel() }
+        lastTrades.keys.retainAll(activeTickets)
     }
 
-    private fun animateProfit(
-        ticket: String,
-        view: TextView,
-        from: Double,
-        to: Double,
+    private fun createTradeCard(
+        trade: Trade,
         currency: String,
-        volume: Double,
-        trend: String,
-    ) {
-        profitAnimators.remove(ticket)?.cancel()
-        val oldColor = if (from >= 0) 0xFF49E3A0.toInt() else 0xFFFF7894.toInt()
-        val newColor = if (to >= 0) 0xFF49E3A0.toInt() else 0xFFFF7894.toInt()
-        val arrow = when (trend) {
-            "up" -> "↑"
-            "down" -> "↓"
-            else -> "→"
+    ): Pair<LinearLayout, TradeCardViews> {
+        val tone = tradeTone(trade)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                when {
+                    trade.isPending -> intArrayOf(0xFF292419.toInt(), 0xFF101817.toInt())
+                    trade.profit < 0 -> intArrayOf(0xFF2B1D21.toInt(), 0xFF101817.toInt())
+                    else -> intArrayOf(0xFF1D2B25.toInt(), 0xFF101817.toInt())
+                },
+            ).apply {
+                cornerRadius = dp(19).toFloat()
+                setStroke(dp(1), when {
+                    trade.isPending -> 0x66E5BF69
+                    trade.profit < 0 -> 0x66F07886
+                    else -> 0x664A6B5A
+                }.toInt())
+            }
         }
-        val animator = ValueAnimator.ofFloat(from.toFloat(), to.toFloat()).apply {
-            duration = 450
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(makeText("●", 10f, 0xFF50DEA0.toInt(), true))
+        val symbol = makeText(trade.symbol, 14f, 0xFFEDF4EF.toInt(), true).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding(dp(5), 0, dp(4), 0)
+        }
+        header.addView(
+            symbol,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val side = makeText(
+            "${trade.side} · ${trade.volume.volumeText()}",
+            10f,
+            0xFF93A89E.toInt(),
+        ).apply {
+            background = roundedColor(0xFF0B1211.toInt(), 0xFF243731.toInt(), 9f)
+            setPadding(dp(7), dp(4), dp(7), dp(4))
+        }
+        header.addView(side)
+        val phaseColor = phaseColor(trade)
+        val phaseBadge = makeText(trade.phaseText(), 9f, phaseColor, true).apply {
+            background = roundedColor(phaseBackgroundColor(trade), phaseBorderColor(trade), 999f)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setLetterSpacing(0.035f)
+        }
+        header.addView(
+            phaseBadge,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(7) },
+        )
+        card.addView(header)
+
+        val profitRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(11), 0, 0)
+        }
+        val profit = makeText(trade.profit.moneyWithCurrency(currency), 31f, tone, true).apply {
+            includeFontPadding = false
+            letterSpacing = -0.02f
+        }
+        profitRow.addView(
+            profit,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val pips = makeText(trade.pipsText(), 10f, tone, true).apply {
+            background = roundedColor(phaseBackgroundColor(trade), 0x00000000, 10f)
+            setPadding(dp(9), dp(5), dp(9), dp(5))
+        }
+        profitRow.addView(pips)
+        card.addView(profitRow)
+
+        val market = makeText(trade.marketText(), 11f, tone, true).apply {
+            setPadding(0, dp(2), 0, 0)
+        }
+        card.addView(market)
+
+        val entry = makeText(
+            trade.formatPrice(trade.entry),
+            10f,
+            0xFFE5BF69.toInt(),
+        ).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(1))
+            visibility = if (trade.showEntry && !trade.isPending) View.VISIBLE else View.GONE
+        }
+        card.addView(entry)
+
+        val line = ImageView(this).apply {
+            contentDescription = "Posición del precio entre stop loss y objetivo"
+            setImageBitmap(TradeLineRenderer.render(this@MainActivity, trade, 0xFF101817.toInt()))
+        }
+        card.addView(
+            line,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(18),
+            ),
+        )
+
+        val levels = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(1), 0, 0)
+        }
+        val stopColor = when {
+            trade.isPending || trade.phase == "protected" -> 0xFFE5BF69.toInt()
+            trade.phase == "cruise" -> 0xFF50DEA0.toInt()
+            else -> 0xFFF07886.toInt()
+        }
+        val stop = makeText(trade.stopText(), 9.5f, stopColor).apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        levels.addView(
+            stop,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        val targetText = trade.targetText()
+        if (targetText.isNotBlank()) {
+            val targetColor = when {
+                trade.isPending -> 0xFFEDF4EF.toInt()
+                trade.phase == "protected" -> 0xFF50DEA0.toInt()
+                else -> 0xFFE5BF69.toInt()
+            }
+            val target = makeText(targetText, 9.5f, targetColor).apply {
+                gravity = Gravity.END
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            levels.addView(
+                target,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(7)
+                },
+            )
+        }
+        card.addView(levels)
+
+        if (trade.phase == "cruise") {
+            card.addView(makeText(
+                "${"%.1f".format(Locale.US, trade.gapPips)} pips del TP Trailing",
+                10f,
+                0xFF93A89E.toInt(),
+            ).apply {
+                setPadding(0, dp(8), 0, 0)
+            })
+        }
+
+        return card to TradeCardViews(profit, pips, market, line)
+    }
+
+    private fun animateTrade(
+        ticket: String,
+        views: TradeCardViews,
+        from: Trade,
+        to: Trade,
+        currency: String,
+    ) {
+        if (from.profit == to.profit && from.pips == to.pips &&
+            from.market == to.market && from.progress == to.progress
+        ) return
+        profitAnimators.remove(ticket)?.cancel()
+        val oldColor = tradeTone(from)
+        val newColor = tradeTone(to)
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 380
+            interpolator = DecelerateInterpolator(2f)
             addUpdateListener {
-                val value = it.animatedValue as Float
-                view.text = "$volume lotes  ·  ${value.toDouble().moneyText()} $currency $arrow"
-                view.setTextColor(ArgbEvaluator().evaluate(it.animatedFraction, oldColor, newColor) as Int)
+                val fraction = it.animatedValue as Float
+                val profit = from.profit + (to.profit - from.profit) * fraction
+                val pips = from.pips + (to.pips - from.pips) * fraction
+                val market = from.market + (to.market - from.market) * fraction
+                val progress = (from.progress + (to.progress - from.progress) * fraction)
+                    .roundToInt().coerceIn(0, 100)
+                val animated = to.copy(
+                    profit = profit,
+                    pips = pips,
+                    market = market,
+                    progress = progress,
+                )
+                views.profit.text = profit.moneyWithCurrency(currency)
+                views.pips.text = animated.pipsText()
+                views.market.text = animated.marketText()
+                val currentTone = ArgbEvaluator().evaluate(fraction, oldColor, newColor) as Int
+                views.profit.setTextColor(currentTone)
+                views.pips.setTextColor(currentTone)
+                views.market.setTextColor(currentTone)
+                views.line.setImageBitmap(
+                    TradeLineRenderer.render(this@MainActivity, animated, 0xFF101817.toInt()),
+                )
             }
         }
         profitAnimators[ticket] = animator
         animator.start()
+    }
+
+    private fun animateSummaryProfit(from: Double, to: Double, currency: String) {
+        summaryAnimator?.cancel()
+        val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 380
+            interpolator = DecelerateInterpolator(2f)
+            addUpdateListener {
+                val fraction = it.animatedValue as Float
+                val value = from + (to - from) * fraction
+                profitSummary.text = value.moneyWithCurrency(currency)
+                profitSummary.setTextColor(
+                    ArgbEvaluator().evaluate(
+                        fraction,
+                        tradeToneForProfit(from),
+                        tradeToneForProfit(to),
+                    ) as Int,
+                )
+            }
+        }
+        summaryAnimator = animator
+        animator.start()
+    }
+
+    private fun makeText(
+        text: String,
+        sizeSp: Float,
+        color: Int,
+        bold: Boolean = false,
+    ): TextView = TextView(this).apply {
+        this.text = text
+        textSize = sizeSp
+        setTextColor(color)
+        typeface = android.graphics.Typeface.create(
+            "sans-serif",
+            if (bold) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL,
+        )
+        setFontFeatureSettings("tnum")
+        includeFontPadding = false
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun roundedColor(fill: Int, stroke: Int, radiusDp: Float): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radiusDp.toInt()).toFloat()
+            if (stroke != 0) setStroke(dp(1), stroke)
+        }
+
+    private fun tradeTone(trade: Trade): Int = when {
+        trade.isPending -> 0xFFE5BF69.toInt()
+        else -> tradeToneForProfit(trade.profit)
+    }
+
+    private fun tradeToneForProfit(profit: Double): Int =
+        if (profit >= 0) 0xFF50DEA0.toInt() else 0xFFF07886.toInt()
+
+    private fun phaseColor(trade: Trade): Int = when {
+        trade.isPending || trade.phase == "protected" -> 0xFFE5BF69.toInt()
+        trade.profit < 0 -> 0xFFF07886.toInt()
+        else -> 0xFF50DEA0.toInt()
+    }
+
+    private fun phaseBackgroundColor(trade: Trade): Int = when {
+        trade.isPending || trade.phase == "protected" -> 0x262F2818
+        trade.profit < 0 -> 0x264F2229
+        else -> 0x26153629
+    }
+
+    private fun phaseBorderColor(trade: Trade): Int = when {
+        trade.isPending || trade.phase == "protected" -> 0x73E5BF69
+        trade.profit < 0 -> 0x73F07886
+        else -> 0x7350DEA0
     }
 
     private fun checkForUpdate() {
@@ -201,7 +544,7 @@ class MainActivity : Activity() {
                     } else {
                         AlertDialog.Builder(this)
                             .setTitle("Actualización ${update.versionName}")
-                            .setMessage("Hay una nueva versión de OroTradeWidget. ¿Descargarla e iniciar el instalador?")
+                            .setMessage("Hay una nueva versión de OroTelegram. ¿Descargarla e iniciar el instalador?")
                             .setNegativeButton("Más tarde", null)
                             .setPositiveButton("Descargar") { _, _ -> downloadUpdate(update) }
                             .show()
@@ -248,7 +591,7 @@ class MainActivity : Activity() {
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")),
                 REQUEST_INSTALL_PERMISSION,
             )
-            status.text = "Permite instalaciones desde OroTradeWidget y vuelve para instalar."
+            status.text = "Permite instalaciones desde OroTelegram y vuelve para instalar."
             return
         }
         pendingInstall = null
@@ -333,7 +676,7 @@ class MainActivity : Activity() {
             setPadding(dp(18), dp(12), dp(18), dp(12))
         }
         val previewTitle = TextView(this).apply {
-            text = "XAUUSD · BUY · CRUCERO"
+            text = "XAUUSD-VIP · BUY · ACTIVA"
             textSize = 15f
             setTypeface(null, android.graphics.Typeface.BOLD)
         }
@@ -357,7 +700,7 @@ class MainActivity : Activity() {
             ).apply { marginStart = dp(8) })
         }
         val previewDetails = TextView(this).apply {
-            text = "Entrada 2,354.42  ·  SL / BE +45"
+            text = "2644.34  ·  SL 2637.50  ·  BE 2647.00"
             textSize = 12f
         }
         preview.addView(previewTitle)
@@ -450,7 +793,7 @@ class MainActivity : Activity() {
         }
         content.addView(transparencyLabel)
         val transparencySlider = SeekBar(this).apply {
-            max = 100
+            max = 90
             progress = transparency
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(
@@ -458,7 +801,7 @@ class MainActivity : Activity() {
                     progress: Int,
                     fromUser: Boolean,
                 ) {
-                    transparency = progress.coerceIn(0, 100)
+                    transparency = progress.coerceIn(0, 90)
                     refreshPreview()
                 }
 
@@ -475,16 +818,15 @@ class MainActivity : Activity() {
         })
         val swatches = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val presetColors = listOf(
-            0xFF111719.toInt(),
-            0xFF172331.toInt(),
-            0xFF25372D.toInt(),
-            0xFF32283B.toInt(),
-            0xFFE9EDE9.toInt(),
-            0xFFF0E6D6.toInt(),
+            0xFF101817.toInt(),
+            0xFF0C241C.toInt(),
+            0xFF211A0E.toInt(),
+            0xFFF2F6F4.toInt(),
         )
+        val presetNames = listOf("Obsidiana", "Esmeralda", "Oro", "Claro")
         presetColors.forEachIndexed { index, color ->
             val swatch = TextView(this).apply {
-                contentDescription = "Preajuste de fondo ${index + 1}"
+                contentDescription = "Preajuste ${presetNames[index]}"
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
                     setColor(color)
@@ -508,6 +850,22 @@ class MainActivity : Activity() {
             )
         }
         content.addView(swatches)
+        val presetLabels = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        presetNames.forEach { name ->
+            presetLabels.addView(
+                TextView(this).apply {
+                    text = name
+                    gravity = Gravity.CENTER
+                    textSize = 9f
+                    setTextColor(0xFF93A89E.toInt())
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+        }
+        content.addView(presetLabels)
         refreshPreview()
 
         val scroll = ScrollView(this).apply { addView(content) }

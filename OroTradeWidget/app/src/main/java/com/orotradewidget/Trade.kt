@@ -27,6 +27,9 @@ data class Trade(
     val cruiseFloor: Double,
     val profitTrend: String,
 ) {
+    val isPending: Boolean
+        get() = status.equals("PENDING", ignoreCase = true)
+
     companion object {
         fun fromJson(j: JSONObject): Trade {
             val side = j.optString("side", "BUY")
@@ -40,26 +43,37 @@ data class Trade(
             )
             val gap = j.optDouble("gap_pips", 0.0)
             val stopPips = j.optDouble("stop_pips", 0.0)
-            val target = if (phase == "active") beTrigger else tp
+            val isPending = j.optString("status").equals("PENDING", ignoreCase = true)
+            val target = when {
+                isPending -> entry
+                phase == "active" -> beTrigger
+                else -> tp
+            }
             val e = if (sl > 0 && target > 0 && sl != target) {
                 if (side.startsWith("BUY")) (entry - sl) / (target - sl) else (sl - entry) / (sl - target)
             } else 0.5
             val market = j.optDouble("market", 0.0)
             val cruiseFloor = j.optDouble("cruise_floor", if (side.startsWith("BUY")) entry + 9.0 else entry - 9.0)
-            val calculatedProgress = when (phase) {
-                "cruise" -> (gap / 100.0 * 100).toInt().coerceIn(0, 100)
-                else -> if (sl > 0 && target > 0 && sl != target) {
+            val calculatedProgress = when {
+                isPending && sl > 0 && entry > 0 && sl != entry -> {
+                    val low = minOf(sl, entry)
+                    val high = maxOf(sl, entry)
+                    (((market - low) / (high - low)) * 100).toInt().coerceIn(0, 100)
+                }
+                phase == "cruise" -> gap.toInt().coerceIn(0, 100)
+                sl > 0 && target > 0 && sl != target -> {
                     val ratio = if (side.startsWith("BUY")) (market - sl) / (target - sl)
                         else (sl - market) / (sl - target)
                     (ratio * 100).toInt().coerceIn(0, 100)
-                } else j.optInt("progress", 50)
+                }
+                else -> j.optInt("progress", 50)
             }
             return Trade(
                 j.optString("ticket"), j.optString("symbol"), side, j.optString("status"),
                 j.optDouble("volume"), entry, sl, tp, market,
                 j.optDouble("profit"), j.optDouble("pips"), calculatedProgress, e.toFloat(),
                 j.optInt("digits", 2).coerceIn(0, 8),
-                phase, j.optBoolean("show_entry", phase == "active"),
+                phase, j.optBoolean("show_entry", phase == "active") && !isPending,
                 j.optString("sl_label", "SL"), j.optString("tp_label", "TP de señal"), gap, stopPips,
                 beTrigger, cruiseFloor, j.optString("profit_trend", "steady"),
             )
@@ -68,27 +82,27 @@ data class Trade(
 
     fun formatPrice(value: Double): String = if (value == 0.0) "—" else String.format(java.util.Locale.US, "% .${digits}f", value).trim()
     fun phaseText(): String = when {
-        status.equals("PENDING", ignoreCase = true) -> "PENDIENTE"
-        phase == "protected" -> "BE PROTEGIDO"
+        isPending -> "PENDIENTE"
+        phase == "protected" -> "BE"
         phase == "cruise" -> "CRUCERO"
         else -> "ACTIVA"
     }
-    fun stopText(): String = when (phase) {
-        "cruise" -> "Piso dinámico ${formatPrice(sl)} (+${stopPips.toInt()} pips)"
-        "protected" -> "BE ${formatPrice(sl)} (+${stopPips.toInt()} pips)"
+    fun stopText(): String = when {
+        isPending -> "✕ ${formatPrice(sl)}"
+        phase == "cruise" -> "TP Trailing ${formatPrice(sl)}"
+        phase == "protected" -> "BE ${formatPrice(sl)}"
         else -> "SL ${formatPrice(sl)}"
     }
-    fun targetText(): String = when (phase) {
-        "active" -> "BE +45 ${formatPrice(beTrigger)}"
-        "protected" -> "TP señal ${formatPrice(tp)}"
-        "cruise" -> ""
+    fun targetText(): String = when {
+        isPending -> formatPrice(entry)
+        phase == "active" -> "BE ${formatPrice(beTrigger)}"
+        phase == "protected" -> "TP ${formatPrice(tp)}"
+        phase == "cruise" -> ""
         else -> "TP ${formatPrice(tp)}"
     }
-    fun marketText(): String = if (phase == "cruise") {
-        "Precio ${formatPrice(market)} · ${"%.1f".format(java.util.Locale.US, gapPips)} pips del piso"
-    } else "Precio ${formatPrice(market)} · ${progress}% del recorrido"
+    fun marketText(): String = formatPrice(market)
 
-    fun pipsText(): String = if (status.equals("PENDING", ignoreCase = true)) {
+    fun pipsText(): String = if (isPending) {
         "— pips"
     } else {
         String.format(java.util.Locale.US, "%+.1f pips", pips)
@@ -111,13 +125,26 @@ data class Trade(
 
 fun Double.priceText(): String = if (this == 0.0) "—" else String.format(java.util.Locale.US, "%.2f", this)
 fun Double.moneyText(): String = String.format(java.util.Locale.US, "%+.2f", this)
+fun Double.volumeText(): String =
+    String.format(java.util.Locale.US, "%.2f", this).trimEnd('0').trimEnd('.')
+
 fun Double.moneyWithCurrency(currency: String): String {
-    val amount = moneyText()
+    val absolute = String.format(java.util.Locale.US, "%.2f", kotlin.math.abs(this))
+    if (kotlin.math.abs(this) < 0.005) {
+        return when (currency.uppercase(java.util.Locale.US)) {
+            "USD" -> "$0.00"
+            "EUR" -> "€0.00"
+            "GBP" -> "£0.00"
+            "JPY" -> "¥0.00"
+            else -> "0.00 $currency"
+        }
+    }
+    val sign = if (this > 0) "+" else "-"
     return when (currency.uppercase(java.util.Locale.US)) {
-        "USD" -> "\$$amount"
-        "EUR" -> "€$amount"
-        "GBP" -> "£$amount"
-        "JPY" -> "¥$amount"
-        else -> "$amount $currency"
+        "USD" -> "$sign\$$absolute"
+        "EUR" -> "$sign€$absolute"
+        "GBP" -> "$sign£$absolute"
+        "JPY" -> "$sign¥$absolute"
+        else -> "$sign$absolute $currency"
     }
 }

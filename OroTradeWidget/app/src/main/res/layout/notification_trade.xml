@@ -2,133 +2,181 @@
     android:id="@+id/notif_root"
     android:layout_width="match_parent"
     android:layout_height="wrap_content">
+
     <ImageView
         android:id="@+id/notif_background"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:contentDescription="@null"
         android:scaleType="fitXY" />
+
     <LinearLayout
         android:id="@+id/notif_content"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:paddingStart="8dp"
-        android:paddingEnd="8dp"
-        android:paddingTop="5dp"
-        android:paddingBottom="5dp">
+        android:paddingStart="12dp"
+        android:paddingTop="9dp"
+        android:paddingEnd="12dp"
+        android:paddingBottom="9dp">
+
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal">
+
             <TextView
                 android:id="@+id/notif_connection_dot"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginEnd="5dp"
                 android:text="●"
-                android:textSize="11sp" />
+                android:textColor="#50DEA0"
+                android:textSize="10sp" />
+
             <TextView
                 android:id="@+id/notif_title"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:ellipsize="end"
+                android:fontFeatureSettings="tnum"
                 android:maxLines="1"
                 android:text="XAUUSD-VIP"
-                android:textStyle="bold"
-                android:textSize="15sp" />
+                android:textColor="#EDF4EF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
             <TextView
                 android:id="@+id/notif_live"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:text="EN VIVO"
-                android:textSize="10sp"
+                android:background="@drawable/phase_pill_green"
+                android:fontFeatureSettings="tnum"
+                android:paddingStart="8dp"
+                android:paddingTop="3dp"
+                android:paddingEnd="8dp"
+                android:paddingBottom="3dp"
+                android:text="ACTIVA"
+                android:textColor="#50DEA0"
+                android:textSize="9sp"
                 android:textStyle="bold" />
         </LinearLayout>
+
         <TextView
             android:id="@+id/notif_subtitle"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
+            android:layout_marginTop="4dp"
             android:ellipsize="end"
+            android:fontFeatureSettings="tnum"
             android:maxLines="1"
-            android:text="SELL · ACTIVA · 0.03 lotes"
+            android:text="BUY · 0.01 lotes · EN VIVO"
+            android:textColor="#93A89E"
             android:textSize="10sp" />
+
         <LinearLayout
             android:id="@+id/notif_profit_row"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
+            android:layout_marginTop="6dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
+
             <TextView
                 android:id="@+id/notif_profit"
-                android:layout_width="wrap_content"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:fontFeatureSettings="tnum"
+                android:includeFontPadding="false"
                 android:text="+$24.80"
-                android:textSize="25sp"
+                android:textColor="#50DEA0"
+                android:textSize="28sp"
                 android:textStyle="bold" />
+
             <TextView
                 android:id="@+id/notif_profit_pips"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
+                android:fontFeatureSettings="tnum"
                 android:text="+18.4 pips"
-                android:textSize="11sp"
+                android:textColor="#50DEA0"
+                android:textSize="10sp"
                 android:textStyle="bold" />
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/notif_market"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="1dp"
+            android:fontFeatureSettings="tnum"
+            android:text="2644.34"
+            android:textColor="#50DEA0"
+            android:textSize="10sp"
+            android:textStyle="bold" />
+
         <TextView
             android:id="@+id/notif_entry"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="1dp"
+            android:layout_marginTop="7dp"
+            android:fontFeatureSettings="tnum"
             android:gravity="center"
-            android:text="Entrada 2,354.42"
+            android:text="2642.50"
+            android:textColor="#E5BF69"
             android:textSize="10sp" />
+
         <ImageView
             android:id="@+id/notif_line"
             android:layout_width="match_parent"
-            android:layout_height="16dp"
-            android:layout_marginTop="1dp"
-            android:contentDescription="Precio entre stop loss y nivel favorable"
+            android:layout_height="17dp"
+            android:contentDescription="Posición del precio entre stop loss y objetivo"
             android:scaleType="fitXY" />
+
         <LinearLayout
             android:id="@+id/notif_levels"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="1dp"
+            android:gravity="center_vertical"
             android:orientation="horizontal">
+
             <TextView
                 android:id="@+id/notif_sl"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:ellipsize="end"
+                android:fontFeatureSettings="tnum"
                 android:maxLines="1"
-                android:text="SL 2,351.92"
+                android:text="SL 2637.50"
+                android:textColor="#F07886"
                 android:textSize="9sp" />
+
             <TextView
                 android:id="@+id/notif_tp"
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:ellipsize="end"
+                android:fontFeatureSettings="tnum"
                 android:gravity="end"
                 android:maxLines="1"
-                android:text="BE +45 2,358.92"
+                android:text="BE 2647.00"
+                android:textColor="#E5BF69"
                 android:textSize="9sp" />
         </LinearLayout>
+
         <TextView
-            android:id="@+id/notif_market"
+            android:id="@+id/notif_cruise_gap"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="2dp"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text="Precio 2,354.42"
-            android:textSize="10sp" />
+            android:layout_marginTop="5dp"
+            android:fontFeatureSettings="tnum"
+            android:textColor="#93A89E"
+            android:textSize="9sp"
+            android:visibility="gone" />
     </LinearLayout>
 </FrameLayout>

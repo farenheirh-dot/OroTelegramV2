@@ -19,21 +19,25 @@ object TradeLineRenderer {
         val radius = 4 * density
         val bar = RectF(pad, y - radius, width - pad, y + radius)
         val palette = backgroundColor?.let(WidgetAppearance::palette)
-        p.color = palette?.track ?: 0xFF302A40.toInt()
+        p.color = palette?.track ?: 0xFF2D423B.toInt()
         canvas.drawRoundRect(bar, radius, radius, p)
         val span = width - 2 * pad
-        val color = if (trade.profit >= 0) {
-            palette?.positive ?: 0xFF49E3A0.toInt()
+        val color = if (trade.isPending) {
+            palette?.accent ?: 0xFFE5BF69.toInt()
+        } else if (trade.profit >= 0) {
+            palette?.positive ?: 0xFF50DEA0.toInt()
         } else {
-            palette?.negative ?: 0xFFFF7894.toInt()
+            palette?.negative ?: 0xFFF07886.toInt()
         }
         val marketX: Float
-        if (trade.phase == "cruise") {
+        if (trade.isPending) {
+            marketX = pad + span * trade.progress.coerceIn(0, 100) / 100f
+        } else if (trade.phase == "cruise") {
             val floorX = pad
             marketX = pad + span * trade.progress.coerceIn(0, 100) / 100f
             p.color = color
             canvas.drawRoundRect(RectF(minOf(marketX, floorX), y - radius, maxOf(marketX, floorX), y + radius), radius, radius, p)
-            p.color = 0xFFFFD166.toInt()
+            p.color = palette?.positive ?: 0xFF50DEA0.toInt()
             p.strokeWidth = 2 * density
             canvas.drawLine(floorX, y - 9 * density, floorX, y + 9 * density, p)
         } else {
@@ -47,11 +51,11 @@ object TradeLineRenderer {
                 radius,
                 p,
             )
-            p.color = palette?.negative ?: 0xFFF28EA5.toInt()
+            p.color = palette?.negative ?: 0xFFF07886.toInt()
             p.strokeWidth = 2 * density
             canvas.drawLine(stopX, y - 9 * density, stopX, y + 9 * density, p)
             p.color = if (trade.phase == "protected") {
-                palette?.positive ?: 0xFF49E3A0.toInt()
+                palette?.positive ?: 0xFF50DEA0.toInt()
             } else {
                 palette?.accent ?: 0xFFFFD166.toInt()
             }
@@ -63,7 +67,11 @@ object TradeLineRenderer {
                 canvas.drawLine(entryX, y - 9 * density, entryX, y + 9 * density, p)
             }
         }
-        p.color = 0xFFF5F1FF.toInt()
+        p.color = if (trade.isPending) {
+            palette?.accent ?: 0xFFE5BF69.toInt()
+        } else {
+            palette?.primary ?: 0xFFEDF4EF.toInt()
+        }
         canvas.drawCircle(marketX, y, 6 * density, p)
         p.color = color
         canvas.drawCircle(marketX, y, 3.5f * density, p)

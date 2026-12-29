@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Shader
 import android.os.Build
 import android.util.TypedValue
 import android.util.LruCache
@@ -24,7 +26,7 @@ data class WidgetTextPalette(
 object WidgetAppearance {
     const val BACKGROUND_KEY = "widget_background_color"
     const val BACKGROUND_TRANSPARENCY_KEY = "widget_background_transparency"
-    private const val DEFAULT_BACKGROUND = 0xFF111719.toInt()
+    private const val DEFAULT_BACKGROUND = 0xFF101817.toInt()
     private val backgroundCache = LruCache<String, Bitmap>(4)
 
     fun baseBackgroundColor(context: Context): Int =
@@ -33,8 +35,8 @@ object WidgetAppearance {
 
     fun backgroundTransparency(context: Context): Int =
         context.getSharedPreferences(MonitorService.PREFS, Context.MODE_PRIVATE)
-            .getInt(BACKGROUND_TRANSPARENCY_KEY, 0)
-            .coerceIn(0, 100)
+            .getInt(BACKGROUND_TRANSPARENCY_KEY, 10)
+            .coerceIn(0, 90)
 
     fun backgroundColor(context: Context): Int {
         val base = baseBackgroundColor(context)
@@ -67,10 +69,10 @@ object WidgetAppearance {
         return WidgetTextPalette(
             primary = primary,
             secondary = secondary,
-            positive = bestContrast(background, Color.rgb(93, 235, 169), Color.rgb(0, 105, 57)),
-            negative = bestContrast(background, Color.rgb(255, 125, 149), Color.rgb(166, 25, 55)),
-            accent = bestContrast(background, Color.rgb(244, 211, 139), Color.rgb(111, 75, 0)),
-            track = bestContrast(background, Color.rgb(174, 190, 182), Color.rgb(68, 80, 74)),
+            positive = bestContrast(background, Color.rgb(80, 222, 160), Color.rgb(0, 105, 57)),
+            negative = bestContrast(background, Color.rgb(240, 120, 134), Color.rgb(166, 25, 55)),
+            accent = bestContrast(background, Color.rgb(229, 191, 105), Color.rgb(111, 75, 0)),
+            track = bestContrast(background, Color.rgb(45, 66, 59), Color.rgb(200, 213, 207)),
         )
     }
 
@@ -97,8 +99,24 @@ object WidgetAppearance {
             height - density,
         )
         val radius = cornerRadiusDp * density
-        paint.color = color
+        val base = Color.rgb(Color.red(color), Color.green(color), Color.blue(color))
+        val green = blend(base, Color.rgb(80, 222, 160), 0.075f)
+        val gold = blend(base, Color.rgb(229, 191, 105), 0.045f)
+        paint.shader = LinearGradient(
+            0f,
+            0f,
+            width.toFloat(),
+            height.toFloat(),
+            intArrayOf(
+                Color.argb(Color.alpha(color), Color.red(green), Color.green(green), Color.blue(green)),
+                color,
+                Color.argb(Color.alpha(color), Color.red(gold), Color.green(gold), Color.blue(gold)),
+            ),
+            null,
+            Shader.TileMode.CLAMP,
+        )
         canvas.drawRoundRect(bounds, radius, radius, paint)
+        paint.shader = null
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = density
         val track = palette(color).track
@@ -135,6 +153,18 @@ object WidgetAppearance {
             channel(Color.green(background), Color.green(foreground)),
             channel(Color.blue(background), Color.blue(foreground)),
         )
+    }
+
+    fun phaseBackgroundResource(trade: Trade): Int = when {
+        trade.isPending || trade.phase == "protected" -> R.drawable.phase_pill_gold
+        trade.profit < 0 -> R.drawable.phase_pill_red
+        else -> R.drawable.phase_pill_green
+    }
+
+    fun phaseTextColor(trade: Trade, palette: WidgetTextPalette): Int = when {
+        trade.isPending || trade.phase == "protected" -> palette.accent
+        trade.profit < 0 -> palette.negative
+        else -> palette.positive
     }
 
     private fun contrastRatio(first: Int, second: Int): Double {

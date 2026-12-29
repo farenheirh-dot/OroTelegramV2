@@ -134,8 +134,8 @@ class MonitorService : Service() {
                 this,
                 backgroundColor,
                 360,
-                if (trade == null) 50 else 70,
-                14f,
+                if (trade == null) 84 else 96,
+                18f,
             ),
         )
         expanded.setImageViewBitmap(
@@ -144,26 +144,37 @@ class MonitorService : Service() {
                 this,
                 backgroundColor,
                 360,
-                if (trade == null) 72 else 188,
-                14f,
+                when {
+                    trade == null -> 86
+                    trade.phase == "cruise" -> 236
+                    else -> 220
+                },
+                18f,
             ),
         )
-        compact.setTextColor(R.id.notif_compact_dot, if (connected) palette.positive else palette.negative)
+        compact.setTextColor(
+            R.id.notif_compact_dot,
+            if (connected) palette.positive else palette.negative,
+        )
         compact.setTextColor(R.id.notif_compact_title, palette.primary)
-        compact.setTextColor(R.id.notif_compact_live, if (connected) palette.positive else palette.negative)
-        compact.setTextColor(R.id.notif_compact_profit, palette.primary)
-        compact.setTextColor(R.id.notif_compact_pips, palette.secondary)
+        compact.setTextColor(R.id.notif_compact_live, palette.positive)
+        compact.setTextColor(R.id.notif_compact_profit, palette.positive)
+        compact.setTextColor(R.id.notif_compact_pips, palette.positive)
+        compact.setTextColor(R.id.notif_compact_market, palette.positive)
         compact.setTextColor(R.id.notif_compact_subtitle, palette.secondary)
-        expanded.setTextColor(R.id.notif_connection_dot, if (connected) palette.positive else palette.negative)
+        expanded.setTextColor(
+            R.id.notif_connection_dot,
+            if (connected) palette.positive else palette.negative,
+        )
         expanded.setTextColor(R.id.notif_title, palette.primary)
-        expanded.setTextColor(R.id.notif_live, if (connected) palette.positive else palette.negative)
+        expanded.setTextColor(R.id.notif_live, palette.positive)
         expanded.setTextColor(R.id.notif_subtitle, palette.secondary)
-        expanded.setTextColor(R.id.notif_profit, palette.primary)
-        expanded.setTextColor(R.id.notif_profit_pips, palette.secondary)
-        expanded.setTextColor(R.id.notif_entry, palette.secondary)
+        expanded.setTextColor(R.id.notif_profit, palette.positive)
+        expanded.setTextColor(R.id.notif_profit_pips, palette.positive)
+        expanded.setTextColor(R.id.notif_entry, palette.accent)
         expanded.setTextColor(R.id.notif_sl, palette.negative)
         expanded.setTextColor(R.id.notif_tp, palette.accent)
-        expanded.setTextColor(R.id.notif_market, palette.secondary)
+        expanded.setTextColor(R.id.notif_market, palette.positive)
         val title: String
         val subtitle: String
         if (!connected) {
@@ -175,50 +186,68 @@ class MonitorService : Service() {
             }
             compact.setTextViewText(R.id.notif_compact_title, title)
             compact.setTextViewText(R.id.notif_compact_live, "SIN CONEXIÓN")
+            compact.setInt(
+                R.id.notif_compact_live,
+                "setBackgroundResource",
+                R.drawable.phase_pill_red,
+            )
             compact.setTextColor(R.id.notif_compact_live, palette.negative)
             compact.setTextViewText(R.id.notif_compact_subtitle, subtitle)
             compact.setViewVisibility(R.id.notif_compact_profit_row, android.view.View.GONE)
+            compact.setViewVisibility(R.id.notif_compact_market, android.view.View.GONE)
             expanded.setTextViewText(R.id.notif_title, title)
             expanded.setTextViewText(R.id.notif_live, "SIN CONEXIÓN")
+            expanded.setInt(
+                R.id.notif_live,
+                "setBackgroundResource",
+                R.drawable.phase_pill_red,
+            )
             expanded.setTextColor(R.id.notif_live, palette.negative)
             expanded.setTextViewText(R.id.notif_subtitle, subtitle)
-            expanded.setViewVisibility(R.id.notif_profit_row, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_entry, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_line, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_levels, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_sl, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_market, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_tp, android.view.View.GONE)
+            setTradeDetailsVisible(expanded, false)
         } else if (trade == null) {
             title = "OroTelegram"
             subtitle = "Sin operaciones · en espera"
             compact.setTextViewText(R.id.notif_compact_title, title)
-            compact.setTextViewText(R.id.notif_compact_live, "EN VIVO")
+            compact.setTextViewText(R.id.notif_compact_live, "EN ESPERA")
+            compact.setInt(
+                R.id.notif_compact_live,
+                "setBackgroundResource",
+                R.drawable.phase_pill_green,
+            )
             compact.setTextViewText(R.id.notif_compact_subtitle, subtitle)
             compact.setViewVisibility(R.id.notif_compact_profit_row, android.view.View.GONE)
+            compact.setViewVisibility(R.id.notif_compact_market, android.view.View.GONE)
             expanded.setTextViewText(R.id.notif_title, title)
-            expanded.setTextViewText(R.id.notif_live, "EN VIVO")
+            expanded.setTextViewText(R.id.notif_live, "EN ESPERA")
+            expanded.setInt(
+                R.id.notif_live,
+                "setBackgroundResource",
+                R.drawable.phase_pill_green,
+            )
             expanded.setTextViewText(R.id.notif_subtitle, subtitle)
-            expanded.setViewVisibility(R.id.notif_profit_row, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_entry, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_line, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_levels, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_sl, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_market, android.view.View.GONE)
-            expanded.setViewVisibility(R.id.notif_tp, android.view.View.GONE)
+            setTradeDetailsVisible(expanded, false)
         } else {
             val more = if (arr.length() > 1) " · +${arr.length() - 1}" else ""
             title = "${trade.symbol}$more"
-            subtitle = "${trade.side} · ${trade.phaseText()} · ${trade.volume} lotes"
+            val volume = trade.volume.volumeText()
+            val sideVolume = "${trade.side} · $volume"
+            subtitle = "$sideVolume · ${if (trade.isPending) "EN ESPERA" else "EN VIVO"}"
             val currency = data.optString("currency", "USD")
             val profitText = trade.profit.moneyWithCurrency(currency)
             val pipsText = trade.pipsText()
             compact.setTextViewText(R.id.notif_compact_title, title)
-            compact.setTextViewText(R.id.notif_compact_live, "EN VIVO")
-            compact.setTextViewText(
-                R.id.notif_compact_profit,
-                profitText,
+            compact.setTextViewText(R.id.notif_compact_live, trade.phaseText())
+            compact.setInt(
+                R.id.notif_compact_live,
+                "setBackgroundResource",
+                WidgetAppearance.phaseBackgroundResource(trade),
             )
+            compact.setTextColor(
+                R.id.notif_compact_live,
+                WidgetAppearance.phaseTextColor(trade, palette),
+            )
+            compact.setTextViewText(R.id.notif_compact_profit, profitText)
             compact.setTextViewText(R.id.notif_compact_pips, pipsText)
             compact.setTextColor(
                 R.id.notif_compact_profit,
@@ -226,18 +255,31 @@ class MonitorService : Service() {
             )
             compact.setTextColor(
                 R.id.notif_compact_pips,
-                if (trade.pips >= 0) palette.positive else palette.negative,
+                if (trade.isPending) palette.secondary
+                else if (trade.pips >= 0) palette.positive else palette.negative,
+            )
+            compact.setTextViewText(R.id.notif_compact_market, trade.marketText())
+            compact.setTextColor(
+                R.id.notif_compact_market,
+                if (trade.isPending) palette.accent
+                else if (trade.profit >= 0) palette.positive else palette.negative,
             )
             compact.setContentDescription(
                 R.id.notif_compact_profit,
                 "$profitText, $pipsText",
             )
-            compact.setTextViewText(
-                R.id.notif_compact_subtitle,
-                "${trade.side} · ${trade.phaseText()} · ${trade.formatPrice(trade.market)}",
-            )
+            compact.setTextViewText(R.id.notif_compact_subtitle, sideVolume)
             expanded.setTextViewText(R.id.notif_title, title)
-            expanded.setTextViewText(R.id.notif_live, "EN VIVO")
+            expanded.setTextViewText(R.id.notif_live, trade.phaseText())
+            expanded.setInt(
+                R.id.notif_live,
+                "setBackgroundResource",
+                WidgetAppearance.phaseBackgroundResource(trade),
+            )
+            expanded.setTextColor(
+                R.id.notif_live,
+                WidgetAppearance.phaseTextColor(trade, palette),
+            )
             expanded.setTextViewText(R.id.notif_subtitle, subtitle)
             expanded.setTextViewText(R.id.notif_profit, profitText)
             expanded.setTextColor(
@@ -247,7 +289,8 @@ class MonitorService : Service() {
             expanded.setTextViewText(R.id.notif_profit_pips, pipsText)
             expanded.setTextColor(
                 R.id.notif_profit_pips,
-                if (trade.pips >= 0) palette.positive else palette.negative,
+                if (trade.isPending) palette.secondary
+                else if (trade.pips >= 0) palette.positive else palette.negative,
             )
             expanded.setContentDescription(
                 R.id.notif_profit,
@@ -256,26 +299,44 @@ class MonitorService : Service() {
             expanded.setTextViewText(R.id.notif_sl, trade.stopText())
             expanded.setTextColor(
                 R.id.notif_sl,
-                if (trade.phase == "cruise" || trade.phase == "protected") {
-                    palette.positive
-                } else {
-                    palette.negative
+                when {
+                    trade.isPending || trade.phase == "protected" -> palette.accent
+                    trade.phase == "cruise" -> palette.positive
+                    else -> palette.negative
                 },
             )
             expanded.setTextViewText(R.id.notif_tp, trade.targetText())
+            expanded.setTextColor(R.id.notif_tp, when {
+                trade.isPending -> palette.primary
+                trade.phase == "protected" -> palette.positive
+                else -> palette.accent
+            })
             expanded.setViewVisibility(
                 R.id.notif_tp,
                 if (trade.phase == "cruise") android.view.View.GONE else android.view.View.VISIBLE,
             )
             expanded.setTextViewText(
                 R.id.notif_entry,
-                if (trade.showEntry) trade.entryText() else "",
+                if (trade.showEntry && !trade.isPending) trade.formatPrice(trade.entry) else "",
             )
             expanded.setViewVisibility(
                 R.id.notif_entry,
-                if (trade.showEntry) android.view.View.VISIBLE else android.view.View.GONE,
+                if (trade.showEntry && !trade.isPending) android.view.View.VISIBLE else android.view.View.GONE,
             )
             expanded.setTextViewText(R.id.notif_market, trade.marketText())
+            expanded.setTextColor(
+                R.id.notif_market,
+                if (trade.isPending) palette.accent
+                else if (trade.profit >= 0) palette.positive else palette.negative,
+            )
+            expanded.setTextViewText(
+                R.id.notif_cruise_gap,
+                "${"%.1f".format(java.util.Locale.US, trade.gapPips)} pips del TP Trailing",
+            )
+            expanded.setViewVisibility(
+                R.id.notif_cruise_gap,
+                if (trade.phase == "cruise") android.view.View.VISIBLE else android.view.View.GONE,
+            )
             expanded.setImageViewBitmap(
                 R.id.notif_line,
                 TradeLineRenderer.render(this, trade, backgroundColor),
@@ -299,6 +360,17 @@ class MonitorService : Service() {
             .setCustomContentView(compact)
             .setCustomBigContentView(expanded)
             .build()
+    }
+
+    private fun setTradeDetailsVisible(views: RemoteViews, visible: Boolean) {
+        val visibility = if (visible) android.view.View.VISIBLE else android.view.View.GONE
+        views.setViewVisibility(R.id.notif_profit_row, visibility)
+        views.setViewVisibility(R.id.notif_entry, visibility)
+        views.setViewVisibility(R.id.notif_line, visibility)
+        views.setViewVisibility(R.id.notif_levels, visibility)
+        views.setViewVisibility(R.id.notif_market, visibility)
+        views.setViewVisibility(R.id.notif_tp, visibility)
+        views.setViewVisibility(R.id.notif_cruise_gap, android.view.View.GONE)
     }
 
     private fun createChannel() {
@@ -334,6 +406,6 @@ class MonitorService : Service() {
         private const val CHANNEL_ID = "mt5_live"
         private const val NOTIFICATION_ID = 7102
         private const val UPDATE_MS = 3000L
-        private const val TAG = "OroTradeWidget"
+        private const val TAG = "OroTelegram"
     }
 }

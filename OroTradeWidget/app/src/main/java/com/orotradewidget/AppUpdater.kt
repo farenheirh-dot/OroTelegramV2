@@ -34,7 +34,8 @@ object AppUpdater {
         val versionName = manifest.getString("versionName")
         val apkName = manifest.getString("apkAsset")
         val sha256 = manifest.getString("sha256").lowercase()
-        require(apkName.startsWith("OroTradeWidget-") && apkName.endsWith(".apk")
+        require((apkName.startsWith("OroTradeWidget-") || apkName.startsWith("OroTelegram-"))
+                && apkName.endsWith(".apk")
                 && !apkName.contains('/') && !apkName.contains('\\')) {
             "Nombre de APK inválido en el manifiesto."
         }
@@ -54,7 +55,7 @@ object AppUpdater {
     fun downloadAndVerify(context: Context, update: AppUpdate): File {
         val directory = File(context.cacheDir, "updates")
         if (!directory.exists() && !directory.mkdirs()) error("No se pudo crear la carpeta de descarga.")
-        val destination = File(directory, "OroTradeWidget-${update.versionName}.apk")
+        val destination = File(directory, "OroTelegram-${update.versionName}.apk")
         val temporary = File(directory, "${destination.name}.part")
         var connection: HttpURLConnection? = null
         try {
