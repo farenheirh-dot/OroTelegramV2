@@ -19,11 +19,12 @@ android {
         applicationId = "com.orotradewidget"
         minSdk = 26
         targetSdk = 34
-        versionCode = 21
-        versionName = "0.4.14"
+        versionCode = 22
+        versionName = "0.4.15"
     }
 }
 
 dependencies {
     implementation("androidx.core:core:1.13.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

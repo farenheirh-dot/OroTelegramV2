@@ -25,10 +25,10 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 
 ### Configuración gratuita del punto de conexión estable
 
-La dirección gratuita `workers.dev` funciona como intermediario: OroTelegramV2 publica en KV la URL temporal de Quick Tunnel al iniciar, y el Worker reenvía a esa URL las consultas de OroTradeWidget. El celular conserva una sola dirección; no necesita recibir el enlace nuevo del PC.
+La dirección gratuita `workers.dev` funciona como intermediario: OroTelegramV2 publica en KV la URL temporal de Quick Tunnel al iniciar, y el Worker reenvía a esa URL las consultas de OroTradeWidget. Para el precio en vivo, el Worker entrega la dirección WebSocket vigente y el teléfono conecta directamente al túnel. El celular conserva una sola dirección; no necesita recibir el enlace nuevo del PC.
 
 1. En Cloudflare, abre **Workers & Pages** y crea un Worker llamado, por ejemplo, `orotelegramv2-bridge`. Activa su subdominio `workers.dev`.
-2. En el editor del Worker, reemplaza el contenido por [`worker/src/index.js`](worker/src/index.js) y despliega. Si ya tenías un Worker, vuelve a desplegar esta versión para habilitar la ruta `/api/history`.
+2. En el editor del Worker, reemplaza el contenido por [`worker/src/index.js`](worker/src/index.js) y despliega. Si ya tenías un Worker, vuelve a desplegar esta versión para habilitar `/api/history` y `/api/live-url`.
 3. Crea un namespace de **Workers KV**, por ejemplo `OroBridgeState`.
 4. En el Worker, abre **Settings → Bindings → Add → KV namespace**. Usa `BRIDGE_STATE` como variable y selecciona `OroBridgeState`; vuelve a desplegar.
 5. Abre OroTelegramV2 en el PC y ve a **Ajustes → Configurar enlace automático**. Pulsa **COPIAR** junto a la clave `BRIDGE_PUBLISH_TOKEN`. Si aún no tenías una, el programa la genera y guarda localmente. Puedes cancelar el diálogo mientras terminas el Worker.
@@ -59,9 +59,11 @@ Se requiere Python 3 de 64 bits. MT5 debe estar instalado y abierto en el PC.
 7. En HiOS, permite mostrar contenido de notificaciones en la pantalla bloqueada y deja OroTelegram sin restricciones de batería.
 8. La versión instalada aparece al final de la pantalla principal. Para actualizar, pulsa **Buscar actualización** y confirma la instalación cuando Android lo solicite.
 
-El celular puede estar en datos móviles o en otra Wi-Fi. El PC, MT5 y OroTelegramV2 deben permanecer activos y con Internet. Al reiniciar OroTelegramV2, el Worker recibe automáticamente la nueva URL temporal; no hay que cambiar la configuración del celular. KV puede tardar un poco en propagar el cambio y OroTradeWidget volverá a consultar cada 3 segundos.
+El celular puede estar en datos móviles o en otra Wi-Fi. El PC, MT5 y OroTelegramV2 deben permanecer activos y con Internet. Al reiniciar OroTelegramV2, el Worker recibe automáticamente la nueva URL temporal; no hay que cambiar la configuración del celular. KV puede tardar un poco en propagar el cambio.
 
-El intermediario y KV tienen límites gratuitos publicados por Cloudflare: actualmente 100.000 solicitudes Worker/día, 100.000 lecturas KV/día y 1.000 escrituras KV/día. Un celular consultando cada 3 segundos genera alrededor de 28.800 lecturas/solicitudes al día. Los límites pueden cambiar. [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) · [KV pricing](https://developers.cloudflare.com/kv/platform/pricing/) · [`workers.dev`](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)
+Con una operación activa, el PC muestrea MT5 cada 0,5 s y envía al teléfono los cambios por WebSocket. No garantiza mostrar cada tick individual: depende de la frecuencia de MT5, la conexión y la red móvil. El sondeo HTTP de 3 s se mantiene como respaldo. Los mensajes WebSocket no generan una solicitud Worker por actualización; cada conexión o reconexión consulta `/api/live-url`. El sondeo de respaldo, si se mantiene activo todo el día, representa unas 28.800 solicitudes Worker y lecturas KV diarias por teléfono.
+
+El intermediario y KV tienen límites gratuitos publicados por Cloudflare: actualmente 100.000 solicitudes Worker/día, 100.000 lecturas KV/día y 1.000 escrituras KV/día. Los límites pueden cambiar. [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) · [KV pricing](https://developers.cloudflare.com/kv/platform/pricing/) · [`workers.dev`](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)
 
 El Worker es público, pero exige `MOBILE_API_TOKEN` para el seguimiento y `BRIDGE_PUBLISH_TOKEN` para actualizar la dirección del PC. No compartas ninguno. El Worker y el túnel solo exponen la API de lectura; no reciben credenciales de MT5 ni ejecutan operaciones. No abras puertos del router. Quick Tunnels son gratuitos para pruebas/desarrollo y Cloudflare no garantiza disponibilidad continua; [documentación oficial](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/).
 

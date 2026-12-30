@@ -76,6 +76,26 @@ export default {
       return jsonResponse({ ok: true });
     }
 
+    if (pathname === "/api/live-url" && request.method === "GET") {
+      if (!await matchesBearer(request, env.MOBILE_API_TOKEN)) {
+        return jsonResponse({ ok: false, error: "No autorizado" }, 401);
+      }
+      if (!env.BRIDGE_STATE) {
+        return jsonResponse({ ok: false, error: "Falta enlazar BRIDGE_STATE" }, 503);
+      }
+
+      const tunnelUrl = normalizeQuickTunnel(
+        await env.BRIDGE_STATE.get(URL_KEY) || "",
+      );
+      if (!tunnelUrl) {
+        return jsonResponse({ ok: false, error: "El PC aún no ha publicado un enlace activo" }, 503);
+      }
+
+      return jsonResponse({
+        url: `${tunnelUrl.replace(/^https:/, "wss:")}/api/live`,
+      });
+    }
+
     if (
       (pathname === "/api/status" || pathname === "/api/history")
       && request.method === "GET"

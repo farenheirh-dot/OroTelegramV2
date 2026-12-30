@@ -7,18 +7,23 @@ kept under the current user's AppData, never beside the project files.
 from __future__ import annotations
 
 import asyncio
+import base64
 import concurrent.futures
 import copy
 from datetime import datetime, timezone
+import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import queue
 import re
+import select
 import secrets
 import shutil
 import sqlite3
+import struct
 import subprocess
 import threading
 import time
@@ -101,6 +106,86 @@ GROUP_RULES_FILE = APP_DIR / "group_rules.json"
 MOBILE_WORKER_URL_FILE = APP_DIR / "mobile_widget_worker.url"
 MOBILE_WORKER_PUBLISH_TOKEN_FILE = APP_DIR / "mobile_widget_worker.token"
 MOBILE_WORKER_REFRESH_MS = 12 * 60 * 60 * 1000
+MOBILE_STREAM_POLL_SECONDS = 0.5
+MOBILE_STREAM_HEARTBEAT_SECONDS = 20.0
+MOBILE_WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _encode_mobile_websocket_frame(opcode: int, payload: bytes) -> bytes:
+    header = bytearray((0x80 | opcode,))
+    length = len(payload)
+    if length <= 125:
+        header.append(length)
+    elif length <= 0xFFFF:
+        header.append(126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", length))
+    return bytes(header) + payload
+
+
+def _consume_mobile_websocket_frames(connection, pending: bytearray) -> bool:
+    try:
+        readable, _, _ = select.select([connection], [], [], 0)
+        if not readable:
+            return True
+        chunk = connection.recv(4096)
+    except OSError:
+        return False
+    if not chunk:
+        return False
+    pending.extend(chunk)
+
+    while len(pending) >= 2:
+        first, second = pending[0], pending[1]
+        opcode = first & 0x0F
+        masked = bool(second & 0x80)
+        length = second & 0x7F
+        offset = 2
+        if (
+            first & 0x70
+            or not masked
+            or (opcode >= 0x8 and (not (first & 0x80) or length > 125))
+        ):
+            connection.sendall(_encode_mobile_websocket_frame(0x8, struct.pack("!H", 1002)))
+            return False
+        if length == 126:
+            if len(pending) < offset + 2:
+                return True
+            length = struct.unpack("!H", pending[offset:offset + 2])[0]
+            offset += 2
+        elif length == 127:
+            if len(pending) < offset + 8:
+                return True
+            length = struct.unpack("!Q", pending[offset:offset + 8])[0]
+            offset += 8
+        if length > 65536:
+            connection.sendall(_encode_mobile_websocket_frame(0x8, struct.pack("!H", 1009)))
+            return False
+        if len(pending) < offset + 4 + length:
+            return True
+
+        mask = pending[offset:offset + 4]
+        offset += 4
+        payload = bytes(
+            value ^ mask[index % 4]
+            for index, value in enumerate(pending[offset:offset + length])
+        )
+        del pending[:offset + length]
+
+        if opcode == 0x8:
+            connection.sendall(_encode_mobile_websocket_frame(0x8, payload[:125]))
+            return False
+        if opcode == 0x9:
+            if len(payload) > 125:
+                connection.sendall(_encode_mobile_websocket_frame(0x8, struct.pack("!H", 1002)))
+                return False
+            connection.sendall(_encode_mobile_websocket_frame(0xA, payload))
+        elif opcode != 0xA:
+            connection.sendall(_encode_mobile_websocket_frame(0x8, struct.pack("!H", 1003)))
+            return False
+    return True
 
 
 def _normalize_mobile_worker_url(value: str) -> str:
@@ -718,6 +803,7 @@ class TelegramMonitor:
         )
         self.trade_history = TradeHistory()
         self.mobile_httpd = None
+        self.mobile_stream_stop = threading.Event()
         self.mobile_tunnel = None
         self.mobile_token = self._load_mobile_widget_token()
         self.mobile_worker_url = self._load_mobile_worker_url()
@@ -1014,6 +1100,93 @@ class TelegramMonitor:
             "currency": str(account.currency), "trades": trades, "updated": now,
         }
 
+    def _serve_mobile_websocket(self, handler: BaseHTTPRequestHandler) -> None:
+        key = handler.headers.get("Sec-WebSocket-Key", "")
+        try:
+            decoded_key = base64.b64decode(key, validate=True)
+        except (ValueError, TypeError):
+            decoded_key = b""
+        connection_header = {
+            part.strip().casefold()
+            for part in handler.headers.get("Connection", "").split(",")
+        }
+        if (
+            handler.headers.get("Upgrade", "").casefold() != "websocket"
+            or "upgrade" not in connection_header
+            or handler.headers.get("Sec-WebSocket-Version") != "13"
+            or len(decoded_key) != 16
+        ):
+            handler.send_error(400, "Invalid WebSocket handshake")
+            return
+
+        accept = base64.b64encode(
+            hashlib.sha1(
+                (key + MOBILE_WEBSOCKET_GUID).encode("ascii"),
+            ).digest(),
+        ).decode("ascii")
+        handler.send_response(101, "Switching Protocols")
+        handler.send_header("Upgrade", "websocket")
+        handler.send_header("Connection", "Upgrade")
+        handler.send_header("Sec-WebSocket-Accept", accept)
+        handler.end_headers()
+        handler.close_connection = True
+        self._stream_mobile_status(handler.connection)
+
+    def _stream_mobile_status(self, connection) -> None:
+        pending = bytearray()
+        last_signature = None
+        last_sent = time.monotonic()
+        try:
+            while not self.mobile_stream_stop.is_set():
+                payload = self._mobile_status_payload()
+                signature_payload = dict(payload)
+                signature_payload.pop("updated", None)
+                signature = json.dumps(
+                    signature_payload,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                now = time.monotonic()
+                if signature != last_signature:
+                    message = json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                    connection.sendall(_encode_mobile_websocket_frame(0x1, message))
+                    last_signature = signature
+                    last_sent = now
+                elif now - last_sent >= MOBILE_STREAM_HEARTBEAT_SECONDS:
+                    connection.sendall(
+                        _encode_mobile_websocket_frame(
+                            0x1,
+                            b'{"type":"heartbeat"}',
+                        ),
+                    )
+                    last_sent = now
+
+                if not _consume_mobile_websocket_frames(connection, pending):
+                    return
+                self.mobile_stream_stop.wait(MOBILE_STREAM_POLL_SECONDS)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError, OSError):
+            return
+        except Exception:
+            logging.getLogger(__name__).exception("Mobile WebSocket stream failed")
+            try:
+                reason = "Mobile stream unavailable".encode("utf-8")
+                close_payload = struct.pack("!H", 1011) + reason
+                connection.sendall(_encode_mobile_websocket_frame(0x8, close_payload))
+            except OSError:
+                pass
+        finally:
+            if self.mobile_stream_stop.is_set():
+                try:
+                    close_payload = struct.pack("!H", 1001) + b"PC shutting down"
+                    connection.sendall(_encode_mobile_websocket_frame(0x8, close_payload))
+                except OSError:
+                    pass
+
     def _mobile_history_payload(self, page: int) -> dict:
         page_size = 100
         entries, total = self.trade_history.list_recent(
@@ -1044,15 +1217,20 @@ class TelegramMonitor:
             owner = self
 
             class MobileHandler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+
                 def do_GET(self):
                     parsed_url = urlparse(self.path)
-                    if parsed_url.path not in ("/api/status", "/api/history"):
+                    if parsed_url.path not in ("/api/status", "/api/history", "/api/live"):
                         self.send_error(404)
                         return
                     if not owner.mobile_token or not secrets.compare_digest(
                         self.headers.get("Authorization", ""), f"Bearer {owner.mobile_token}"
                     ):
                         self.send_error(401, "Unauthorized")
+                        return
+                    if parsed_url.path == "/api/live":
+                        owner._serve_mobile_websocket(self)
                         return
                     if parsed_url.path == "/api/history":
                         query = parse_qs(parsed_url.query, keep_blank_values=True)
@@ -1085,8 +1263,12 @@ class TelegramMonitor:
                 def log_message(self, _fmt, *_args):
                     return
 
+            class MobileHTTPServer(ThreadingHTTPServer):
+                daemon_threads = True
+                block_on_close = False
+
             try:
-                self.mobile_httpd = ThreadingHTTPServer(("127.0.0.1", 8766), MobileHandler)
+                self.mobile_httpd = MobileHTTPServer(("127.0.0.1", 8766), MobileHandler)
                 threading.Thread(target=self.mobile_httpd.serve_forever, daemon=True).start()
                 self.mobile_bridge_status = "API local activa · solo lectura. Buscando túnel seguro…"
             except OSError as exc:
@@ -6266,6 +6448,7 @@ class TelegramMonitor:
             self.control_task.cancel()
         if self.mobile_httpd:
             try:
+                self.mobile_stream_stop.set()
                 self.mobile_httpd.shutdown()
                 self.mobile_httpd.server_close()
             except OSError:

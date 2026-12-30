@@ -17,27 +17,45 @@ import android.util.Log
 import android.widget.RemoteViews
 import org.json.JSONArray
 import org.json.JSONObject
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MonitorService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
-    private var stopped = false
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
+        .build()
+    private val liveSocketLock = Any()
+    @Volatile private var liveSocket: WebSocket? = null
+    @Volatile private var liveUrlCall: Call? = null
+    @Volatile private var liveSocketConnected = false
+    private var liveSocketConnecting = false
+    private var reconnectScheduled = false
+    private var reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
+    @Volatile private var stopped = false
     private val loop: Runnable = object : Runnable {
         override fun run() {
             if (stopped) return
             worker.execute {
-                val previous = readSnapshot()
-                val data = withProfitTrends(fetchSnapshot())
-                notifyTradeChanges(previous, data)
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(SNAPSHOT, data.toString()).apply()
+                ensureLiveSocket()
+                applySnapshot(fetchSnapshot())
                 handler.post {
-                    publish(data)
-                    TradeWidgetProvider.refreshAll(this@MonitorService)
-                    SquareTradeWidgetProvider.refreshAll(this@MonitorService)
-                    sendBroadcast(Intent(ACTION_UPDATE).setPackage(packageName))
                     if (!stopped) handler.postDelayed(loop, UPDATE_MS)
                 }
             }
@@ -79,6 +97,215 @@ class MonitorService : Service() {
             Log.w(TAG, "Lectura MT5 fallida", e)
             JSONObject().put("ok", false).put("error", "Sin conexión con el PC · ${e.message ?: "error de red"}").put("trades", JSONArray())
         } finally { conn?.disconnect() }
+    }
+
+    private fun applySnapshot(snapshot: JSONObject) {
+        val previous = readSnapshot()
+        val data = withProfitTrends(snapshot)
+        notifyTradeChanges(previous, data)
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString(SNAPSHOT, data.toString())
+            .apply()
+        if (data.optBoolean("ok", false)) {
+            if (hasActiveSignal(data)) ensureLiveSocket() else disconnectLiveSocket()
+        }
+        handler.post {
+            if (stopped) return@post
+            publish(data)
+            TradeWidgetProvider.refreshAll(this)
+            SquareTradeWidgetProvider.refreshAll(this)
+            sendBroadcast(Intent(ACTION_UPDATE).setPackage(packageName))
+        }
+    }
+
+    private fun ensureLiveSocket() {
+        if (!hasActiveSignal(readSnapshot())) return
+        synchronized(liveSocketLock) {
+            if (stopped || liveSocketConnected || liveSocketConnecting || reconnectScheduled) return
+            liveSocketConnecting = true
+        }
+
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val host = prefs.getString(HOST, "")?.trimEnd('/') ?: ""
+        val token = prefs.getString(TOKEN, "") ?: ""
+        if (host.isBlank() || token.isBlank()) {
+            synchronized(liveSocketLock) { liveSocketConnecting = false }
+            return
+        }
+
+        val request = Request.Builder()
+            .url("$host/api/live-url")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "application/json")
+            .get()
+            .build()
+        val call = httpClient.newCall(request)
+        liveUrlCall = call
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (call.isCanceled()) return
+                failLiveSocket("No se pudo resolver el stream en vivo", e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (liveUrlCall !== call) {
+                    response.close()
+                    return
+                }
+                response.use {
+                    if (!it.isSuccessful) {
+                        failLiveSocket("El Worker rechazó el stream en vivo (HTTP ${it.code})")
+                        return
+                    }
+                    val socketUrl = try {
+                        JSONObject(it.body?.string().orEmpty()).optString("url")
+                    } catch (e: Exception) {
+                        failLiveSocket("Respuesta inválida al resolver el stream", e)
+                        return
+                    }
+                    if (!isValidLiveSocketUrl(socketUrl)) {
+                        failLiveSocket("El Worker devolvió una URL WebSocket inválida")
+                        return
+                    }
+                    if (stopped) {
+                        synchronized(liveSocketLock) { liveSocketConnecting = false }
+                        return
+                    }
+                    val socketRequest = Request.Builder()
+                        .url(socketUrl)
+                        .header("Authorization", "Bearer $token")
+                        .build()
+                    val socket = httpClient.newWebSocket(
+                        socketRequest,
+                        createLiveSocketListener(),
+                    )
+                    synchronized(liveSocketLock) { liveSocket = socket }
+                    liveUrlCall = null
+                }
+            }
+        })
+    }
+
+    private fun isValidLiveSocketUrl(value: String): Boolean {
+        return try {
+            val uri = URI(value)
+            uri.scheme == "wss" &&
+                uri.host?.lowercase(Locale.ROOT)?.endsWith(".trycloudflare.com") == true &&
+                uri.path == "/api/live" &&
+                uri.userInfo == null &&
+                uri.query == null &&
+                uri.fragment == null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun hasActiveSignal(snapshot: JSONObject): Boolean {
+        return snapshot.optBoolean("ok", false) &&
+            (snapshot.optJSONArray("trades")?.length() ?: 0) > 0
+    }
+
+    private fun createLiveSocketListener() = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            synchronized(liveSocketLock) {
+                liveSocket = webSocket
+                liveSocketConnected = true
+                liveSocketConnecting = false
+                reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS
+            }
+            Log.i(TAG, "WebSocket de cotizaciones conectado")
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            val snapshot = try {
+                JSONObject(text)
+            } catch (e: Exception) {
+                Log.w(TAG, "Mensaje WebSocket inválido", e)
+                return
+            }
+            if (snapshot.optString("type") == "heartbeat") return
+            enqueueSnapshot(snapshot)
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            onLiveSocketEnded(webSocket, "WebSocket cerrado ($code)")
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            onLiveSocketEnded(webSocket, "WebSocket desconectado", t)
+        }
+    }
+
+    private fun enqueueSnapshot(snapshot: JSONObject) {
+        if (stopped) return
+        try {
+            worker.execute {
+                if (!stopped) applySnapshot(snapshot)
+            }
+        } catch (e: RejectedExecutionException) {
+            if (!stopped) Log.w(TAG, "No se pudo procesar el snapshot en vivo", e)
+        }
+    }
+
+    private fun failLiveSocket(message: String, error: Throwable? = null) {
+        synchronized(liveSocketLock) {
+            liveUrlCall = null
+            liveSocketConnecting = false
+            liveSocketConnected = false
+            liveSocket = null
+        }
+        if (error == null) Log.w(TAG, message) else Log.w(TAG, message, error)
+        if (hasActiveSignal(readSnapshot())) scheduleLiveSocketReconnect()
+    }
+
+    private fun disconnectLiveSocket() {
+        val (call, socket) = synchronized(liveSocketLock) {
+            val pendingCall = liveUrlCall
+            val activeSocket = liveSocket
+            liveUrlCall = null
+            liveSocket = null
+            liveSocketConnected = false
+            liveSocketConnecting = false
+            pendingCall to activeSocket
+        }
+        call?.cancel()
+        socket?.close(1000, "No active trades")
+    }
+
+    private fun onLiveSocketEnded(
+        webSocket: WebSocket,
+        message: String,
+        error: Throwable? = null,
+    ) {
+        val shouldReconnect = synchronized(liveSocketLock) {
+            if (liveSocket !== webSocket) return@synchronized false
+            liveSocket = null
+            liveSocketConnected = false
+            liveSocketConnecting = false
+            !stopped
+        }
+        if (!shouldReconnect) return
+        if (error == null) Log.w(TAG, message) else Log.w(TAG, message, error)
+        if (hasActiveSignal(readSnapshot())) scheduleLiveSocketReconnect()
+    }
+
+    private fun scheduleLiveSocketReconnect() {
+        val delay = synchronized(liveSocketLock) {
+            if (stopped || reconnectScheduled || !hasActiveSignal(readSnapshot())) return
+            reconnectScheduled = true
+            val current = reconnectDelayMs
+            reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(MAX_RECONNECT_DELAY_MS)
+            current
+        }
+        handler.postDelayed({
+            synchronized(liveSocketLock) { reconnectScheduled = false }
+            if (stopped) return@postDelayed
+            try {
+                worker.execute { ensureLiveSocket() }
+            } catch (e: RejectedExecutionException) {
+                if (!stopped) Log.w(TAG, "No se pudo reintentar el WebSocket", e)
+            }
+        }, delay)
     }
 
     private fun withProfitTrends(data: JSONObject): JSONObject {
@@ -469,6 +696,14 @@ class MonitorService : Service() {
     override fun onDestroy() {
         stopped = true
         handler.removeCallbacksAndMessages(null)
+        liveUrlCall?.cancel()
+        synchronized(liveSocketLock) {
+            liveSocket?.close(1001, "Service stopped")
+            liveSocket = null
+            liveSocketConnected = false
+            liveSocketConnecting = false
+        }
+        httpClient.dispatcher.cancelAll()
         worker.shutdownNow()
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(SNAPSHOT, JSONObject().put("ok", false).put("error", "Seguimiento detenido").put("trades", JSONArray()).toString()).apply()
         TradeWidgetProvider.refreshAll(this)
@@ -489,6 +724,8 @@ class MonitorService : Service() {
         private const val CHANNEL_ID = "mt5_live"
         private const val NOTIFICATION_ID = 7102
         private const val UPDATE_MS = 3000L
+        private const val INITIAL_RECONNECT_DELAY_MS = 5000L
+        private const val MAX_RECONNECT_DELAY_MS = 60000L
         private const val TAG = "OroTelegram"
         private var nextEventId = 10_000
     }

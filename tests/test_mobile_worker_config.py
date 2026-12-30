@@ -1,9 +1,15 @@
 import io
 import json
+import socket
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from telegram_listener import TelegramMonitor, _normalize_mobile_worker_url
+from telegram_listener import (
+    TelegramMonitor,
+    _consume_mobile_websocket_frames,
+    _encode_mobile_websocket_frame,
+    _normalize_mobile_worker_url,
+)
 
 
 class MobileWorkerConfigTests(unittest.TestCase):
@@ -104,6 +110,51 @@ class MobileWorkerConfigTests(unittest.TestCase):
 
         self.assertIn("HTTP 401", monitor.mobile_bridge_status)
         self.assertEqual(monitor.mobile_worker_url, "https://bridge.account.workers.dev")
+
+    def test_mobile_websocket_upgrade_uses_rfc_accept_key(self):
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        monitor._stream_mobile_status = Mock()
+        handler = Mock()
+        handler.headers = {
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "Connection": "keep-alive, Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+        }
+
+        monitor._serve_mobile_websocket(handler)
+
+        handler.send_response.assert_called_once_with(101, "Switching Protocols")
+        accept = next(
+            call.args[1] for call in handler.send_header.call_args_list
+            if call.args[0] == "Sec-WebSocket-Accept"
+        )
+        self.assertEqual(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        monitor._stream_mobile_status.assert_called_once_with(handler.connection)
+
+    def test_mobile_websocket_answers_masked_ping_with_pong(self):
+        client, server = socket.socketpair()
+        try:
+            mask = b"\x01\x02\x03\x04"
+            payload = b"ping"
+            masked_payload = bytes(
+                value ^ mask[index % 4]
+                for index, value in enumerate(payload)
+            )
+            client.sendall(
+                bytes((0x89, 0x80 | len(payload)))
+                + mask
+                + masked_payload
+            )
+
+            self.assertTrue(_consume_mobile_websocket_frames(server, bytearray()))
+            self.assertEqual(
+                client.recv(2 + len(payload)),
+                _encode_mobile_websocket_frame(0xA, payload),
+            )
+        finally:
+            client.close()
+            server.close()
 
 
 class SimpleProcess:
