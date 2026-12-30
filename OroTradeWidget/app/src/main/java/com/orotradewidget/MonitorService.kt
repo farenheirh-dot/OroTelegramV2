@@ -5,7 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.os.Build
 import android.os.Handler
@@ -27,7 +29,9 @@ class MonitorService : Service() {
         override fun run() {
             if (stopped) return
             worker.execute {
+                val previous = readSnapshot()
                 val data = withProfitTrends(fetchSnapshot())
+                notifyTradeChanges(previous, data)
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(SNAPSHOT, data.toString()).apply()
                 handler.post {
                     publish(data)
@@ -78,12 +82,7 @@ class MonitorService : Service() {
     }
 
     private fun withProfitTrends(data: JSONObject): JSONObject {
-        val previousRaw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(SNAPSHOT, "")
-        val previousRoot = try {
-            JSONObject(previousRaw ?: "")
-        } catch (_: Exception) {
-            JSONObject()
-        }
+        val previousRoot = readSnapshot()
         val previousProfits = mutableMapOf<String, Double>()
         if (previousRoot.optBoolean("ok", false)) {
             val previousTrades = previousRoot.optJSONArray("trades") ?: JSONArray()
@@ -108,6 +107,81 @@ class MonitorService : Service() {
         }
         data.put("received_at_ms", System.currentTimeMillis())
         return data
+    }
+
+    private fun readSnapshot(): JSONObject {
+        val previousRaw = getSharedPreferences(PREFS, MODE_PRIVATE).getString(SNAPSHOT, "")
+        return try {
+            JSONObject(previousRaw ?: "")
+        } catch (_: Exception) {
+            JSONObject()
+        }
+    }
+
+    private fun notifyTradeChanges(previous: JSONObject, current: JSONObject) {
+        if (!previous.optBoolean("ok", false) ||
+            !current.optBoolean("ok", false) ||
+            !WidgetAppearance.isSnapshotFresh(previous) ||
+            !WidgetAppearance.isSnapshotFresh(current)
+        ) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+
+        val previousTrades = tradeMap(previous)
+        val currentTrades = tradeMap(current)
+        currentTrades.forEach { (key, trade) ->
+            val previousTrade = previousTrades[key]
+            val newlyOpened = previousTrade == null && !isPending(trade)
+            val pendingWasFilled = previousTrade != null &&
+                isPending(previousTrade) &&
+                !isPending(trade)
+            if (!newlyOpened && !pendingWasFilled) return@forEach
+            val type = if (trade.optString("stage").equals("reentry", ignoreCase = true)) {
+                TradeAlertType.REENTRY
+            } else {
+                TradeAlertType.OPEN
+            }
+            TradeAlertNotifications.post(this, type, trade, nextEventNotificationId())
+        }
+        previousTrades.forEach { (key, trade) ->
+            if (key in currentTrades || isPending(trade)) return@forEach
+            TradeAlertNotifications.post(
+                this,
+                TradeAlertType.CLOSE,
+                trade,
+                nextEventNotificationId(),
+            )
+        }
+    }
+
+    private fun isPending(trade: JSONObject): Boolean =
+        trade.optString("status").equals("PENDING", ignoreCase = true)
+
+    private fun tradeMap(snapshot: JSONObject): Map<String, JSONObject> {
+        val trades = snapshot.optJSONArray("trades") ?: JSONArray()
+        val result = linkedMapOf<String, JSONObject>()
+        for (index in 0 until trades.length()) {
+            val trade = trades.optJSONObject(index) ?: continue
+            val ticket = trade.optString("ticket")
+            val sessionKey = trade.optString("session_key")
+            val generatedTicket = sessionKey.isNotBlank() &&
+                ticket.startsWith("$sessionKey-") &&
+                ticket.removePrefix("$sessionKey-").toIntOrNull() != null
+            val key = if (generatedTicket) {
+                "$sessionKey:${trade.optString("stage", "initial")}"
+            } else {
+                ticket.ifBlank { "missing:$index" }
+            }
+            result[key] = trade
+        }
+        return result
+    }
+
+    private fun nextEventNotificationId(): Int {
+        val result = nextEventId
+        nextEventId = if (nextEventId == Int.MAX_VALUE) 10_000 else nextEventId + 1
+        return result
     }
 
     private fun publish(data: JSONObject) {
@@ -171,7 +245,6 @@ class MonitorService : Service() {
         expanded.setTextColor(R.id.notif_subtitle, palette.secondary)
         expanded.setTextColor(R.id.notif_profit, palette.positive)
         expanded.setTextColor(R.id.notif_profit_pips, palette.positive)
-        expanded.setTextColor(R.id.notif_entry, palette.accent)
         expanded.setTextColor(R.id.notif_sl, palette.negative)
         expanded.setTextColor(R.id.notif_tp, palette.accent)
         expanded.setTextColor(R.id.notif_market, palette.positive)
@@ -207,7 +280,7 @@ class MonitorService : Service() {
             setTradeDetailsVisible(expanded, false)
         } else if (trade == null) {
             title = "OroTelegram"
-            subtitle = "Sin operaciones · en espera"
+            subtitle = "Sin operaciones"
             compact.setTextViewText(R.id.notif_compact_title, title)
             compact.setTextViewText(R.id.notif_compact_live, "EN ESPERA")
             compact.setInt(
@@ -315,9 +388,18 @@ class MonitorService : Service() {
                 R.id.notif_tp,
                 if (trade.phase == "cruise") android.view.View.GONE else android.view.View.VISIBLE,
             )
-            expanded.setTextViewText(
+            expanded.setImageViewBitmap(
                 R.id.notif_entry,
-                if (trade.showEntry && !trade.isPending) trade.formatPrice(trade.entry) else "",
+                if (trade.showEntry && !trade.isPending) {
+                    TradeLineRenderer.renderEntryLabel(
+                        this,
+                        trade,
+                        trade.formatPrice(trade.entry),
+                        palette.accent,
+                    )
+                } else {
+                    null
+                },
             )
             expanded.setViewVisibility(
                 R.id.notif_entry,
@@ -381,6 +463,7 @@ class MonitorService : Service() {
             }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
+        TradeAlertNotifications.ensureChannels(this)
     }
 
     override fun onDestroy() {
@@ -407,5 +490,6 @@ class MonitorService : Service() {
         private const val NOTIFICATION_ID = 7102
         private const val UPDATE_MS = 3000L
         private const val TAG = "OroTelegram"
+        private var nextEventId = 10_000
     }
 }

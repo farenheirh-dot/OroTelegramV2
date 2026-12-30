@@ -17,9 +17,9 @@ class TradeWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
-        private const val COMPACT_HEIGHT_DP = 62
+        private const val COMPACT_HEIGHT_DP = 56
         private const val OFFLINE_HEIGHT_DP = 76
-        private const val ACTIVE_HEIGHT_DP = 156
+        private const val ACTIVE_HEIGHT_DP = 150
 
         fun refreshAll(context: Context) {
             val manager = AppWidgetManager.getInstance(context)
@@ -76,7 +76,6 @@ class TradeWidgetProvider : AppWidgetProvider() {
                 views.setTextColor(R.id.widget_subtitle, palette.secondary)
                 views.setTextColor(R.id.widget_profit, palette.primary)
                 views.setTextColor(R.id.widget_pips, palette.secondary)
-                views.setTextColor(R.id.widget_entry, palette.accent)
                 views.setTextColor(R.id.widget_sl, palette.negative)
                 views.setTextColor(R.id.widget_tp, palette.accent)
                 views.setTextColor(R.id.widget_market, palette.secondary)
@@ -113,7 +112,7 @@ class TradeWidgetProvider : AppWidgetProvider() {
                     views.setTextColor(R.id.widget_live, palette.positive)
                     views.setTextViewText(
                         R.id.widget_subtitle,
-                        "Sin operaciones · en espera",
+                        "Sin operaciones",
                     )
                     setOperationDetailsVisible(views, false)
                 } else {
@@ -154,7 +153,19 @@ class TradeWidgetProvider : AppWidgetProvider() {
                         R.id.widget_profit,
                         "$profitText, $pipsText",
                     )
-                    views.setTextViewText(R.id.widget_entry, trade.formatPrice(trade.entry))
+                    views.setImageViewBitmap(
+                        R.id.widget_entry,
+                        if (trade.showEntry) {
+                            TradeLineRenderer.renderEntryLabel(
+                                context,
+                                trade,
+                                trade.formatPrice(trade.entry),
+                                palette.accent,
+                            )
+                        } else {
+                            null
+                        },
+                    )
                     views.setViewVisibility(
                         R.id.widget_entry,
                         if (trade.showEntry) View.VISIBLE else View.GONE,

@@ -132,21 +132,37 @@ class HistoryActivity : Activity() {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
         refreshButton = Button(this).apply {
-            text = "↻  Sincronizar"
+            text = "Sincronizar"
             textSize = 11f
             setTextColor(0xFFFFFFFF.toInt())
             setTypeface(null, android.graphics.Typeface.BOLD)
             isAllCaps = false
             minWidth = 0
             minimumHeight = 0
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+            includeFontPadding = false
+            compoundDrawablePadding = dp(5)
+            setCompoundDrawablesWithIntrinsicBounds(
+                getDrawable(R.drawable.ic_update)?.mutate()?.apply {
+                    setTint(0xFFFFFFFF.toInt())
+                },
+                null,
+                null,
+                null,
+            )
+            setPadding(dp(10), dp(3), dp(10), dp(3))
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
                 intArrayOf(0xFF1D8C61.toInt(), 0xFF136B49.toInt()),
             ).apply { cornerRadius = dp(12).toFloat() }
             setOnClickListener { syncHistory() }
         }
-        appBar.addView(refreshButton)
+        appBar.addView(
+            refreshButton,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(36),
+            ),
+        )
         root.addView(appBar)
 
         status = TextView(this).apply {
@@ -487,7 +503,7 @@ class HistoryActivity : Activity() {
     private fun finishSync() {
         syncing = false
         refreshButton.isEnabled = true
-        refreshButton.text = "↻  Sincronizar"
+        refreshButton.text = "Sincronizar"
         refreshButton.alpha = 1f
     }
 

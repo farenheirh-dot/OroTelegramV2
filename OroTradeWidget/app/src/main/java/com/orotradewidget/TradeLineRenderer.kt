@@ -5,8 +5,40 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
+import android.util.TypedValue
 
 object TradeLineRenderer {
+    fun renderEntryLabel(
+        context: Context,
+        trade: Trade,
+        label: String,
+        color: Int,
+    ): Bitmap {
+        val density = context.resources.displayMetrics.density
+        val width = (320 * density).toInt().coerceAtLeast(320)
+        val height = (18 * density).toInt().coerceAtLeast(18)
+        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val pad = 5 * density
+        val entryX = pad + (width - 2 * pad) * trade.entryProgress.coerceIn(0f, 1f)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            textAlign = Paint.Align.CENTER
+            textSize = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_SP,
+                10f,
+                context.resources.displayMetrics,
+            )
+            typeface = android.graphics.Typeface.create(
+                android.graphics.Typeface.DEFAULT,
+                android.graphics.Typeface.NORMAL,
+            )
+        }
+        val baseline = height / 2f - (paint.ascent() + paint.descent()) / 2f
+        canvas.drawText(label, entryX, baseline, paint)
+        return bmp
+    }
+
     fun render(context: Context, trade: Trade, backgroundColor: Int? = null): Bitmap {
         val density = context.resources.displayMetrics.density
         val width = (320 * density).toInt().coerceAtLeast(320)

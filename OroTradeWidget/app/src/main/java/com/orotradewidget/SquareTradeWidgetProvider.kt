@@ -17,9 +17,9 @@ class SquareTradeWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
-        private const val COMPACT_HEIGHT_DP = 68
-        private const val OFFLINE_HEIGHT_DP = 82
-        private const val ACTIVE_HEIGHT_DP = 224
+        private const val COMPACT_HEIGHT_DP = 62
+        private const val OFFLINE_HEIGHT_DP = 76
+        private const val ACTIVE_HEIGHT_DP = 214
 
         fun refreshAll(context: Context) {
             val manager = AppWidgetManager.getInstance(context)
@@ -79,7 +79,6 @@ class SquareTradeWidgetProvider : AppWidgetProvider() {
                 views.setTextColor(R.id.widget_square_phase, palette.secondary)
                 views.setTextColor(R.id.widget_square_profit, palette.primary)
                 views.setTextColor(R.id.widget_square_pips, palette.secondary)
-                views.setTextColor(R.id.widget_square_entry, palette.accent)
                 views.setTextColor(R.id.widget_square_stop, palette.negative)
                 views.setTextColor(R.id.widget_square_target, palette.accent)
                 views.setTextColor(R.id.widget_square_market, palette.secondary)
@@ -104,10 +103,11 @@ class SquareTradeWidgetProvider : AppWidgetProvider() {
                 } else if (trade == null) {
                     views.setTextViewText(R.id.widget_square_symbol, "OroTelegram")
                     views.setTextViewText(R.id.widget_square_more, "")
-                    views.setTextViewText(R.id.widget_square_live, "EN VIVO")
+                    views.setTextViewText(R.id.widget_square_live, "EN ESPERA")
+                    views.setTextColor(R.id.widget_square_live, palette.positive)
                     views.setTextViewText(
                         R.id.widget_square_phase,
-                        "Sin operaciones · en espera",
+                        "Sin operaciones",
                     )
                     setOperationDetailsVisible(views, false)
                 } else {
@@ -146,9 +146,18 @@ class SquareTradeWidgetProvider : AppWidgetProvider() {
                         R.id.widget_square_profit,
                         "$profitText, $pipsText",
                     )
-                    views.setTextViewText(
+                    views.setImageViewBitmap(
                         R.id.widget_square_entry,
-                        trade.formatPrice(trade.entry),
+                        if (trade.showEntry) {
+                            TradeLineRenderer.renderEntryLabel(
+                                context,
+                                trade,
+                                trade.formatPrice(trade.entry),
+                                palette.accent,
+                            )
+                        } else {
+                            null
+                        },
                     )
                     views.setViewVisibility(
                         R.id.widget_square_entry,

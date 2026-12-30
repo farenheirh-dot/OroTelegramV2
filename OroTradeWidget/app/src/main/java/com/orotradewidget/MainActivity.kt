@@ -89,6 +89,13 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.widget_appearance_button).setOnClickListener {
             showWidgetAppearance()
         }
+        findViewById<Button>(R.id.tone_button).setOnClickListener {
+            TradeAlertNotifications.ensureChannels(this)
+            startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
+            )
+        }
         connectButton.setOnClickListener {
             val host = prefs.getString(MonitorService.HOST, "").orEmpty()
             val token = prefs.getString(MonitorService.TOKEN, "").orEmpty()
@@ -186,6 +193,8 @@ class MainActivity : Activity() {
         val hasSnapshot = root.length() > 0
         val ok = root.optBoolean("ok", false)
         val connected = ok && WidgetAppearance.isSnapshotFresh(root)
+        val snapshotTrades = root.optJSONArray("trades") ?: JSONArray()
+        val hasOpenTrades = connected && snapshotTrades.length() > 0
         connectButton.text = if (connected) "Reconectar" else "Conectar"
         val receivedAt = root.optLong("received_at_ms", 0L)
         val ageSeconds = if (receivedAt > 0L) {
@@ -195,7 +204,7 @@ class MainActivity : Activity() {
         }
         when {
             connected -> {
-                statusBadge.text = "● EN VIVO"
+                statusBadge.text = if (hasOpenTrades) "● EN VIVO" else "● EN ESPERA"
                 statusBadge.setTextColor(0xFF50DEA0.toInt())
                 statusBadge.background = getDrawable(R.drawable.phase_badge_green)
                 freshness.text = "Cada 3 s · hace ${ageSeconds}s"
@@ -225,7 +234,7 @@ class MainActivity : Activity() {
         }
 
         list.removeAllViews()
-        val tradeArray = if (connected) root.optJSONArray("trades") ?: JSONArray() else JSONArray()
+        val tradeArray = if (connected) snapshotTrades else JSONArray()
         val trades = mutableListOf<Trade>()
         for (i in 0 until tradeArray.length()) {
             val item = tradeArray.optJSONObject(i) ?: continue
@@ -420,7 +429,7 @@ class MainActivity : Activity() {
                     val maximumLeft = (lineContainer.width - entry.width).coerceAtLeast(0).toFloat()
                     val maximumTop = (lineContainer.height - entry.height).coerceAtLeast(0).toFloat()
                     entry.translationX = (markerX - entry.width / 2f).coerceIn(0f, maximumLeft)
-                    val labelTop = (markerY - entry.height - dp(2)).coerceIn(0f, maximumTop)
+                    val labelTop = (markerY - entry.height - dp(11)).coerceIn(0f, maximumTop)
                     entry.translationY = labelTop - entry.top
                 }
             }
