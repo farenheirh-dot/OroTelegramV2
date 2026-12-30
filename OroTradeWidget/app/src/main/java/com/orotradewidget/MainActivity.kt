@@ -22,6 +22,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -32,6 +33,10 @@ import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeParseException
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
@@ -58,6 +63,7 @@ class MainActivity : Activity() {
     private val updateExecutor = Executors.newSingleThreadExecutor()
     private var pendingInstall: File? = null
     private lateinit var updateButton: Button
+    private lateinit var connectButton: Button
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) { renderSaved() }
     }
@@ -74,6 +80,7 @@ class MainActivity : Activity() {
         pendingSummary = findViewById(R.id.summary_pending)
         profitSummary = findViewById(R.id.summary_profit)
         updateButton = findViewById(R.id.update_button)
+        connectButton = findViewById(R.id.connect_button)
         findViewById<TextView>(R.id.version_text).text = "v${BuildConfig.VERSION_NAME} · Solo lectura"
         updateButton.setOnClickListener { checkForUpdate() }
         findViewById<Button>(R.id.history_button).setOnClickListener {
@@ -82,7 +89,7 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.widget_appearance_button).setOnClickListener {
             showWidgetAppearance()
         }
-        findViewById<Button>(R.id.connect_button).setOnClickListener {
+        connectButton.setOnClickListener {
             val host = prefs.getString(MonitorService.HOST, "").orEmpty()
             val token = prefs.getString(MonitorService.TOKEN, "").orEmpty()
             if (host.isBlank() || token.isBlank()) {
@@ -100,6 +107,7 @@ class MainActivity : Activity() {
             statusBadge.setTextColor(0xFFE5BF69.toInt())
             statusBadge.background = getDrawable(R.drawable.phase_badge_gold)
             freshness.text = "Sin lectura activa"
+            connectButton.text = "Conectar"
         }
         findViewById<Button>(R.id.config_button).setOnClickListener { showConnectionSettings() }
         renderSaved()
@@ -155,10 +163,21 @@ class MainActivity : Activity() {
     private fun startMonitor() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(Intent(this, MonitorService::class.java).setAction(MonitorService.ACTION_START))
         else startService(Intent(this, MonitorService::class.java).setAction(MonitorService.ACTION_START))
+        connectButton.text = "Conectando…"
         status.text = "Conectando con MT5…"
         statusBadge.text = "● CONECTANDO"
         statusBadge.setTextColor(0xFFE5BF69.toInt())
         statusBadge.background = getDrawable(R.drawable.phase_badge_gold)
+    }
+
+    private fun formatUpdatedTimestamp(value: String): String {
+        if (value.isBlank()) return "—"
+        return try {
+            val localTime = OffsetDateTime.parse(value).atZoneSameInstant(ZoneId.systemDefault())
+            DateTimeFormatter.ofPattern("d MMM · HH:mm", Locale("es", "ES")).format(localTime)
+        } catch (_: DateTimeParseException) {
+            value
+        }
     }
 
     private fun renderSaved() {
@@ -167,6 +186,7 @@ class MainActivity : Activity() {
         val hasSnapshot = root.length() > 0
         val ok = root.optBoolean("ok", false)
         val connected = ok && WidgetAppearance.isSnapshotFresh(root)
+        connectButton.text = if (connected) "Reconectar" else "Conectar"
         val receivedAt = root.optLong("received_at_ms", 0L)
         val ageSeconds = if (receivedAt > 0L) {
             ((System.currentTimeMillis() - receivedAt).coerceAtLeast(0L) / 1000L).toInt()
@@ -179,7 +199,7 @@ class MainActivity : Activity() {
                 statusBadge.setTextColor(0xFF50DEA0.toInt())
                 statusBadge.background = getDrawable(R.drawable.phase_badge_green)
                 freshness.text = "Cada 3 s · hace ${ageSeconds}s"
-                status.text = "MT5 · cuenta ${root.optString("account", "—")} · actualizado ${root.optString("updated", "—")}"
+                status.text = "MT5 · cuenta ${root.optString("account", "—")} · actualizado ${formatUpdatedTimestamp(root.optString("updated"))}"
             }
             hasSnapshot && ok -> {
                 statusBadge.text = "● DATOS DESACTUALIZADOS"
@@ -350,28 +370,72 @@ class MainActivity : Activity() {
         }
         card.addView(market)
 
+        val lineContainer = FrameLayout(this)
         val entry = makeText(
             trade.formatPrice(trade.entry),
             10f,
             0xFFE5BF69.toInt(),
         ).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(10), 0, dp(1))
             visibility = if (trade.showEntry && !trade.isPending) View.VISIBLE else View.GONE
         }
-        card.addView(entry)
-
         val line = ImageView(this).apply {
             contentDescription = "Posición del precio entre stop loss y objetivo"
             setImageBitmap(TradeLineRenderer.render(this@MainActivity, trade, 0xFF101817.toInt()))
         }
-        card.addView(
+        lineContainer.addView(
             line,
-            LinearLayout.LayoutParams(
+            FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(18),
+                Gravity.BOTTOM,
             ),
         )
+        lineContainer.addView(
+            entry,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ).apply { topMargin = dp(2) },
+        )
+        val positionEntryLabel = {
+            val drawable = line.drawable
+            if (drawable != null && line.width > 0 && line.height > 0 &&
+                entry.width > 0 && lineContainer.width > 0
+            ) {
+                val sourceWidth = drawable.intrinsicWidth.toFloat()
+                val sourceHeight = drawable.intrinsicHeight.toFloat()
+                if (sourceWidth > 0f && sourceHeight > 0f) {
+                    val scale = minOf(line.width / sourceWidth, line.height / sourceHeight)
+                    val drawnWidth = sourceWidth * scale
+                    val drawnHeight = sourceHeight * scale
+                    val imageLeft = line.left + (line.width - drawnWidth) / 2f
+                    val imageTop = line.top + (line.height - drawnHeight) / 2f
+                    val pad = 5f * resources.displayMetrics.density
+                    val progress = trade.entryProgress.coerceIn(0f, 1f)
+                    val markerFraction = (pad + (sourceWidth - 2f * pad) * progress) / sourceWidth
+                    val markerX = imageLeft + drawnWidth * markerFraction
+                    val markerY = imageTop + drawnHeight / 2f
+                    val maximumLeft = (lineContainer.width - entry.width).coerceAtLeast(0).toFloat()
+                    val maximumTop = (lineContainer.height - entry.height).coerceAtLeast(0).toFloat()
+                    entry.translationX = (markerX - entry.width / 2f).coerceIn(0f, maximumLeft)
+                    val labelTop = (markerY - entry.height - dp(2)).coerceIn(0f, maximumTop)
+                    entry.translationY = labelTop - entry.top
+                }
+            }
+        }
+        line.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionEntryLabel() }
+        entry.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionEntryLabel() }
+        lineContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionEntryLabel() }
+        card.addView(
+            lineContainer,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(40),
+            ),
+        )
+        lineContainer.post { positionEntryLabel() }
 
         val levels = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

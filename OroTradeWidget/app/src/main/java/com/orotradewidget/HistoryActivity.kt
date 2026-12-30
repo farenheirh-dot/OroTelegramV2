@@ -1037,6 +1037,7 @@ class HistoryActivity : Activity() {
             ?.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
             ?: "Etapa"
         val tpIndex = leg.optInt("tp_index", 0)
+        val exitReason = leg.nonNullText("exit_reason").orEmpty()
         val volume = leg.optDouble("volume", Double.NaN)
         val entry = leg.optDouble("entry_price", Double.NaN)
         val exit = leg.optDouble("exit_price", Double.NaN)
@@ -1048,13 +1049,14 @@ class HistoryActivity : Activity() {
             leg.optBoolean("pending", false) -> "Pendiente"
             leg.optBoolean("cruise", false) -> "Crucero"
             leg.optBoolean("be_done", false) -> "Break even aplicado"
-            !leg.nonNullText("exit_reason").isNullOrBlank() ->
-                leg.nonNullText("exit_reason")!!.uppercase(Locale.getDefault())
+            exitReason.isNotBlank() -> exitReason.uppercase(Locale.getDefault())
             else -> "En curso"
         }
         val title = buildString {
             append(stage)
-            if (tpIndex > 0) append(" · TP$tpIndex")
+            if (tpIndex > 0 && (exitReason.startsWith("TP", ignoreCase = true) ||
+                    exitReason.contains("TAKE PROFIT", ignoreCase = true))
+            ) append(" · TP$tpIndex")
             if (volume.isFinite()) append(" · ${formatDetailNumber(volume, 3)} lotes")
             append(" · $status")
         }
@@ -1095,7 +1097,11 @@ class HistoryActivity : Activity() {
         }
         val parts = mutableListOf<String>()
         val tpIndex = event.optInt("tp_index", 0)
-        if (tpIndex > 0) parts += "TP$tpIndex"
+        val outcome = event.nonNullText("outcome")
+        val takeProfitReached = type == "tp_hit" ||
+            outcome?.startsWith("TP", ignoreCase = true) == true ||
+            outcome?.contains("TAKE PROFIT", ignoreCase = true) == true
+        if (tpIndex > 0 && takeProfitReached) parts += "TP$tpIndex"
         val volume = event.optDouble("volume", Double.NaN)
         if (volume.isFinite()) parts += "${formatDetailNumber(volume, 3)} lotes"
         val entry = event.optDouble("entry_price", Double.NaN)
@@ -1109,7 +1115,10 @@ class HistoryActivity : Activity() {
         }
         val pips = event.optDouble("pips", Double.NaN)
         if (pips.isFinite()) parts += "${formatSigned(pips, 1)} pips"
-        event.nonNullText("outcome")?.let(parts::add)
+        outcome?.takeUnless {
+            tpIndex > 0 && takeProfitReached &&
+                (it.startsWith("TP", ignoreCase = true) || it.contains("TAKE PROFIT", ignoreCase = true))
+        }?.let(parts::add)
 
         val eventColor = when (type) {
             "visionarios_be" -> 0xFFE5BF69.toInt()
