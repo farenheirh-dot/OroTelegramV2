@@ -1,5 +1,9 @@
 # Historial de versiones
 
+## 1.61 - 2026-12-31
+
+- Reintentar cada 10 segundos las entradas rechazadas por MT5 con `Invalid price` (10015), conservando el nivel de entrada de la estrategia y reevaluando en cada intento si corresponde una entrada a mercado
+
 ## 1.60 - 2026-12-24
 
 - Anular inmediatamente una cancelación pendiente si la señal alcanza BE durante los 60 segundos de espera; validar de nuevo BE antes de cerrar o reintentar

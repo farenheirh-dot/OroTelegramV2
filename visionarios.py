@@ -31,9 +31,12 @@ PIPS_PER_PRICE_UNIT = 10.0
 REENTRY_TP_PIPS = 100.0
 CRUISE_SETTINGS_FILE = Path(os.environ.get("APPDATA", str(Path.home()))) / "OroTelegramV2" / "visionarios_settings.json"
 DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS = 9.0
+PROGRAMMED_ENTRY_THRESHOLD_PIPS = 15.0
 DEFAULT_PENDING_EXPIRATION_PIPS = 40.0
 MAX_PENDING_EXPIRATION_PIPS = 1000.0
 PENDING_EXPIRATION_EXIT_REASON = "expired_favorable_pips"
+INVALID_PRICE_RETCODE = 10015
+INVALID_PRICE_RETRY_SECONDS = 10
 
 
 def normalize_group_name(name: str | None) -> str:
@@ -145,6 +148,8 @@ def price_delta_for_pips(pips: float) -> float:
 def entry_action(
     direction: str, signal_entry: float, quote: float,
     maximum_immediate_pips: float = DEFAULT_MAX_IMMEDIATE_ENTRY_PIPS,
+    pending_price_offset_pips: float = 0.0,
+    market_threshold_pips: float | None = None,
 ) -> dict:
     """Return the decided entry action without placing any MT5 order."""
     side = str(direction).upper()
@@ -161,8 +166,16 @@ def entry_action(
             "kind": "market", "reason": "dentro_del_maximo_inmediato",
             "pips": pips,
         }
+    if market_threshold_pips is not None and pips <= float(market_threshold_pips):
+        return {
+            "kind": "market", "reason": "dentro_del_umbral_programado",
+            "pips": pips,
+        }
+    offset = price_delta_for_pips(pending_price_offset_pips)
     return {
-        "kind": "limit", "price": float(signal_entry),
+        "kind": "limit",
+        "price": signal_entry + offset if side == "BUY" else signal_entry - offset,
+        "reference_price": signal_entry,
         "reason": "supera_el_maximo_inmediato", "pips": pips,
     }
 
@@ -447,7 +460,10 @@ class VisionariosTradeManager:
         if abs(round(volume / step) * step - volume) > 1e-8:
             raise RuntimeError("El lote no coincide con el paso permitido por MT5.")
 
-    def _send_entry(self, session, leg, symbol, volume, pending_price=None):
+    def _send_entry(
+        self, session, leg, symbol, volume, pending_price=None,
+        pending_expiration_ref=None,
+    ):
         account, info = self._demo(symbol, session.get("account_login"), session.get("account_server"))
         self._volume_check(volume, info)
         side = session["side"]
@@ -457,7 +473,10 @@ class VisionariosTradeManager:
         ask_bid = (float(tick.bid), float(tick.ask))
         is_buy = side == "BUY"
         if pending_price is not None and str(leg.get("stage", "initial")) == "initial":
-            session["pending_ref"] = float(pending_price)
+            session["pending_ref"] = float(
+                pending_expiration_ref
+                if pending_expiration_ref is not None else pending_price
+            )
         tag = hashlib.blake2s(
             f"{session['chat_id']}:{session['message_id']}:{leg.get('stage', 'initial')}:{leg['tp_index']}".encode(),
             digest_size=4,
@@ -504,6 +523,55 @@ class VisionariosTradeManager:
             order=getattr(result, "order", None), deal=getattr(result, "deal", None),
             last_error=mt5.last_error() if result is None else None,
         )
+        invalid_price_retcode = getattr(
+            mt5, "TRADE_RETCODE_INVALID_PRICE", INVALID_PRICE_RETCODE,
+        )
+        if result is not None and result.retcode == invalid_price_retcode:
+            stage = str(leg.get("stage", "initial"))
+            reference_value = (
+                session.get("reentry") if stage == "reentry"
+                else session.get("entry")
+            )
+            reference = float(reference_value or 0)
+            retry_count = int(leg.get("retry_count") or 0) + 1
+            retry_at = time.time() + INVALID_PRICE_RETRY_SECONDS
+            retry_price = float(pending_price if pending_price is not None else reference)
+            leg.update({
+                "ticket": 0,
+                "pending": True,
+                "pending_price": retry_price,
+                "pending_expiration_ref": (
+                    float(pending_expiration_ref)
+                    if pending_expiration_ref is not None
+                    else float(pending_price if pending_price is not None else reference)
+                ),
+                "volume": float(volume),
+                "symbol": symbol,
+                "account_login": int(account.login),
+                "account_server": str(account.server),
+                "chat_id": int(session["chat_id"]),
+                "group": str(session["group"]),
+                "signal_message_id": int(session["message_id"]),
+                "opened_at": float(leg.get("opened_at") or time.time()),
+                "best": None,
+                "be_done": False,
+                "cruise": False,
+                "exit_reason": None,
+                "retry_pending": True,
+                "retry_at": retry_at,
+                "retry_count": retry_count,
+                "retry_last_action": "limit" if pending_price is not None else "market",
+                "retry_error": str(getattr(result, "comment", "") or "Invalid price"),
+            })
+            log_event(
+                "mt5_entry_retry_scheduled", chat_id=session.get("chat_id"),
+                signal_message_id=session.get("message_id"), group=session.get("group"),
+                side=side, stage=stage, symbol=symbol, retry_count=retry_count,
+                retry_at=retry_at, retry_after_seconds=INVALID_PRICE_RETRY_SECONDS,
+                reference_price=reference, pending_price=pending_price,
+                retcode=result.retcode, comment=getattr(result, "comment", None),
+            )
+            return None
         if result is None or result.retcode not in {mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_PLACED}:
             raise RuntimeError(f"MT5 rechazó la orden: {mt5.last_error() if result is None else result.comment}")
         ticket = int(getattr(result, "order", 0) or getattr(result, "deal", 0) or 0)
@@ -521,12 +589,20 @@ class VisionariosTradeManager:
                 ticket = int(position.ticket)
         leg.update({"ticket": ticket, "pending": pending_price is not None,
                     "pending_price": pending_price, "volume": volume,
+                    "pending_expiration_ref": (
+                        float(pending_expiration_ref)
+                        if pending_expiration_ref is not None
+                        else pending_price
+                    ),
                     "symbol": symbol, "account_login": int(account.login),
                     "account_server": str(account.server), "chat_id": int(session["chat_id"]),
                     "group": str(session["group"]),
                     "signal_message_id": int(session["message_id"]),
                     "opened_at": time.time(), "best": None, "be_done": False,
-                    "cruise": False, "exit_reason": None})
+                    "cruise": False, "exit_reason": None,
+                    "retry_pending": False})
+        leg.pop("retry_at", None)
+        leg.pop("retry_error", None)
         if position is not None:
             leg["position_id"] = int(getattr(position, "identifier", position.ticket))
             leg["entry_price"] = float(position.price_open)
@@ -541,6 +617,85 @@ class VisionariosTradeManager:
                  "tp": float(target), "signal_tp": float(target),
                  "sl": float(stop)}
                 for index, target in enumerate(targets)]
+
+    def _retry_entry_decision(self, session, leg, quote):
+        stage = str(leg.get("stage", "initial"))
+        if stage == "reentry":
+            return entry_action(
+                session["side"], float(session["reentry"]), quote,
+                self.max_immediate_entry_pips,
+            )
+        return entry_action(
+            session["side"], float(session["entry"]), quote,
+            self.max_immediate_entry_pips,
+            pending_price_offset_pips=PROGRAMMED_ENTRY_THRESHOLD_PIPS,
+            market_threshold_pips=PROGRAMMED_ENTRY_THRESHOLD_PIPS,
+        )
+
+    def _refresh_entry_stage_status(self, session, stage):
+        if session.get("race_active"):
+            return
+        legs = session.get("reentry_orders", []) if stage == "reentry" else session.get("initial", [])
+        if any(leg.get("pending") for leg in legs):
+            session["status"] = "reentry_pending" if stage == "reentry" else "initial_pending"
+        elif any(leg.get("ticket") or leg.get("position_id") for leg in legs):
+            session["status"] = "reentry_open" if stage == "reentry" else "initial_open"
+
+    def _retry_pending_entry_leg(self, session, leg, quote, now=None):
+        if not leg.get("retry_pending"):
+            return None
+        now = time.time() if now is None else float(now)
+        if now < float(leg.get("retry_at") or 0):
+            return None
+        stage = str(leg.get("stage", "initial"))
+        if stage == "reentry" and session.get("cancel_reentry"):
+            self._cancel_order(leg)
+            return "cancelled"
+        if session.get("status") in {"closed", "cancelled"}:
+            self._cancel_order(leg)
+            return "cancelled"
+        decision = self._retry_entry_decision(session, leg, quote)
+        pending_price = decision.get("price") if decision["kind"] == "limit" else None
+        try:
+            self._send_entry(
+                session, leg, session["symbol"],
+                float(leg.get("volume") or session["volume"]),
+                pending_price,
+                pending_expiration_ref=(
+                    decision.get("reference_price")
+                    if stage == "initial" and pending_price is not None else None
+                ),
+            )
+        except Exception as exc:
+            leg.update({
+                "pending": False,
+                "retry_pending": False,
+                "exit_reason": "retry_failed",
+                "retry_error": str(exc),
+            })
+            leg.pop("retry_at", None)
+            self._refresh_entry_stage_status(session, stage)
+            log_event(
+                "mt5_entry_retry_stopped", chat_id=session.get("chat_id"),
+                signal_message_id=session.get("message_id"), group=session.get("group"),
+                side=session.get("side"), stage=stage, symbol=session.get("symbol"),
+                retry_count=int(leg.get("retry_count") or 0), error=str(exc),
+            )
+            self._emit("visionarios_entry_retry_failed", session, leg, error=str(exc))
+            return "failed"
+        if leg.get("retry_pending"):
+            self._emit(
+                "visionarios_entry_retry_pending", session, leg,
+                retry_count=int(leg.get("retry_count") or 0),
+                retry_at=float(leg.get("retry_at") or 0),
+            )
+            return "retry"
+        self._refresh_entry_stage_status(session, stage)
+        self._emit(
+            "visionarios_entry_retry_succeeded", session, leg,
+            action=decision["kind"], price=pending_price,
+        )
+        return "placed"
 
     def _activation_time(self, leg):
         """Best available MT5 entry time for resolving a same-tick race."""
@@ -796,6 +951,8 @@ class VisionariosTradeManager:
             quote = float(tick.ask if side == "BUY" else tick.bid)
             decision = entry_action(
                 side, entry, quote, self.max_immediate_entry_pips,
+                pending_price_offset_pips=PROGRAMMED_ENTRY_THRESHOLD_PIPS,
+                market_threshold_pips=PROGRAMMED_ENTRY_THRESHOLD_PIPS,
             )
             has_reentry = signal.get("reentry") is not None and signal.get("reentry_sl") is not None
             reentry_decision = (entry_action(
@@ -836,7 +993,9 @@ class VisionariosTradeManager:
                 "initial": [], "reentry_orders": [], "cancel_reentry": False,
                 "race_losers": [], "race_active": race_active,
                 "race_winner": winner,
-                "created_at": time.time(), "pending_ref": decision.get("price", entry),
+                "created_at": time.time(), "pending_ref": decision.get(
+                    "reference_price", decision.get("price", entry),
+                ),
                 "initial_decision": decision,
                 "reentry_decision": reentry_decision,
                 "initial_discarded": winner == "reentry",
@@ -857,8 +1016,17 @@ class VisionariosTradeManager:
                         self._save()
                 else:
                     for leg in initial_legs:
-                        self._send_entry(session, leg, symbol, float(volume),
-                                         decision.get("price") if decision["kind"] == "limit" else None)
+                        pending_price = (
+                            decision.get("price")
+                            if decision["kind"] == "limit" else None
+                        )
+                        self._send_entry(
+                            session, leg, symbol, float(volume), pending_price,
+                            pending_expiration_ref=(
+                                decision.get("reference_price")
+                                if pending_price is not None else None
+                            ),
+                        )
                         session["initial"].append(leg)
                         self._save()
                     if race_active:
@@ -876,7 +1044,20 @@ class VisionariosTradeManager:
             self._save()
             self._emit("visionarios_opened", session)
             role = "reentrada" if winner == "reentry" else "entrada inicial"
-            return f"VISIONARIOS · {side} · {role} · {len(initial_legs or reentry_legs)} orden(es) · entrada {entry:g}."
+            retrying = sum(
+                bool(leg.get("retry_pending"))
+                for leg in session["initial"] + session["reentry_orders"]
+            )
+            result = (
+                f"VISIONARIOS · {side} · {role} · "
+                f"{len(initial_legs or reentry_legs)} orden(es) · entrada {entry:g}."
+            )
+            if retrying:
+                result += (
+                    f" MT5 respondió Invalid price; reintentaré "
+                    f"{retrying} orden(es) cada 10 segundos."
+                )
+            return result
 
     def _apply_late_targets(self, session, targets):
         if not targets:
@@ -1059,6 +1240,20 @@ class VisionariosTradeManager:
             return "VISIONARIOS · " + "; ".join(details) + "."
 
     def _cancel_order(self, leg):
+        if leg.get("retry_pending"):
+            leg.update({
+                "pending": False,
+                "retry_pending": False,
+                "exit_reason": "cancelled",
+            })
+            leg.pop("retry_at", None)
+            log_event(
+                "mt5_entry_retry_cancelled", chat_id=leg.get("chat_id"),
+                signal_message_id=leg.get("signal_message_id"),
+                group=leg.get("group"), stage=leg.get("stage"),
+                retry_count=int(leg.get("retry_count") or 0),
+            )
+            return True
         ticket = int(leg.get("ticket", 0) or 0)
         if not ticket or not leg.get("pending"):
             return False
@@ -1250,6 +1445,9 @@ class VisionariosTradeManager:
 
     def _modify_pending_target(self, leg, session, target):
         self._demo(session["symbol"], session.get("account_login"), session.get("account_server"))
+        if leg.get("retry_pending"):
+            leg["tp"] = float(target)
+            return True
         self._promote_filled(leg, session)
         if not leg.get("pending"):
             return self._modify_leg(leg, session, tp=float(target))
@@ -1382,6 +1580,9 @@ class VisionariosTradeManager:
 
     def _modify_pending_prices(self, leg, session, price):
         self._demo(session["symbol"], session.get("account_login"), session.get("account_server"))
+        if leg.get("retry_pending"):
+            leg["pending_price"] = float(price)
+            return True
         self._promote_filled(leg, session)
         if not leg.get("pending"):
             return self._modify_leg(leg, session, sl=float(leg["sl"]),
@@ -1568,7 +1769,7 @@ class VisionariosTradeManager:
                 "currency": str((mt5.account_info() or object()).currency) if mt5.account_info() else "USD"}
 
     def _promote_filled(self, leg, session=None):
-        if not leg.get("pending"): return
+        if leg.get("retry_pending") or not leg.get("pending"): return
         ticket = int(leg["ticket"])
         positions = mt5.positions_get() or ()
         order = mt5.orders_get(ticket=ticket)
@@ -1656,7 +1857,14 @@ class VisionariosTradeManager:
         return "Cierre"
 
     def _manage_leg(self, session, leg, nowquote, atr):
-        pending_ref = float(leg.get("pending_price", session.get("pending_ref", session["entry"])) or 0)
+        if leg.get("retry_pending"):
+            return
+        pending_order_price = float(
+            leg.get("pending_price", session.get("pending_ref", session["entry"])) or 0
+        )
+        pending_expiration_ref = float(
+            leg.get("pending_expiration_ref", pending_order_price) or 0
+        )
         self._promote_filled(leg, session)
         signal_target = self._signal_target(session, leg)
         signal_target_pips = self._signal_target_pips(session, leg)
@@ -1676,7 +1884,7 @@ class VisionariosTradeManager:
                 previous_target = current_target
                 leg["signal_tp"] = signal_target
                 leg["tp"] = active_target
-                if not self._modify_pending_prices(leg, session, pending_ref):
+                if not self._modify_pending_prices(leg, session, pending_order_price):
                     leg["tp"] = previous_target
                     return
             if leg.get("stage") == "reentry":
@@ -1702,11 +1910,14 @@ class VisionariosTradeManager:
                     return
             quote = nowquote[1] if session["side"] == "BUY" else nowquote[0]
             if pending_expired(
-                session["side"], pending_ref, quote,
+                session["side"], pending_expiration_ref, quote,
                 self.pending_expiration_pips,
             ):
-                favorable = ((quote-pending_ref) if session["side"] == "BUY"
-                             else (pending_ref-quote)) * PIPS_PER_PRICE_UNIT
+                favorable = (
+                    (quote-pending_expiration_ref)
+                    if session["side"] == "BUY"
+                    else (pending_expiration_ref-quote)
+                ) * PIPS_PER_PRICE_UNIT
                 if self._cancel_order(leg):
                     leg["exit_reason"] = PENDING_EXPIRATION_EXIT_REASON
                     if session.get("race_active"):
@@ -2066,6 +2277,51 @@ class VisionariosTradeManager:
                     all_legs = (session.get("initial", []) + session.get("reentry_orders", [])
                                 + session.get("race_losers", []))
                     for leg in all_legs:
+                        if leg.get("retry_pending"):
+                            stage = str(leg.get("stage", "initial"))
+                            reference = (
+                                session.get("reentry") if stage == "reentry"
+                                else session.get("entry")
+                            )
+                            entry = float(leg.get("pending_price") or reference or 0)
+                            published_be = (
+                                session.get("reentry_be_published")
+                                if stage == "reentry"
+                                else session.get("entry_be_published")
+                            )
+                            be_price = float(published_be) if published_be is not None else (
+                                entry + (0.3 if side == "BUY" else -0.3)
+                            )
+                            signal_tp = (
+                                leg.get("signal_tp") or leg.get("tp")
+                                or self._target_for_leg(
+                                    session, leg, session.get("targets") or [],
+                                )
+                            )
+                            legs.append({
+                                "ticket": 0,
+                                "volume": float(leg.get("volume") or session.get("volume") or 0),
+                                "stage": stage,
+                                "tp_index": int(leg.get("tp_index") or 1),
+                                "state": "pending",
+                                "entry": entry,
+                                "tp": float(signal_tp) if signal_tp is not None else None,
+                                "tp_active": leg.get("tp") is not None,
+                                "sl": float(leg["sl"]) if leg.get("sl") is not None else None,
+                                "be": be_price,
+                                "be_published": published_be is not None,
+                                "be_done": bool(leg.get("be_done")),
+                                "cruise": bool(leg.get("cruise")),
+                                "market_price": quote,
+                                "digits": int(info.digits),
+                                "pips": ((quote-entry) if side == "BUY" else (entry-quote))
+                                * PIPS_PER_PRICE_UNIT,
+                                "profit": None,
+                                "retrying": True,
+                                "retry_count": int(leg.get("retry_count") or 0),
+                                "retry_at": float(leg.get("retry_at") or 0),
+                            })
+                            continue
                         ticket = int(leg.get("ticket", 0) or 0)
                         pending = bool(leg.get("pending") and ticket
                                        and (mt5.orders_get(ticket=ticket) or ()))
@@ -2251,6 +2507,27 @@ class VisionariosTradeManager:
                                         self._emit("visionarios_target_before_fill", session, leg,
                                                    target=first_target)
                                 session["cancel_reentry"] = True
+                    retry_quote = quote[1] if session["side"] == "BUY" else quote[0]
+                    for leg in session["initial"] + session["reentry_orders"]:
+                        retry_result = self._retry_pending_entry_leg(
+                            session, leg, retry_quote,
+                        )
+                        if retry_result == "retry":
+                            outcomes.append(
+                                f"{session['group']} · {session['side']} · MT5 sigue rechazando "
+                                f"Invalid price; reintento {int(leg.get('retry_count') or 0)} "
+                                "en 10 segundos."
+                            )
+                        elif retry_result == "placed":
+                            outcomes.append(
+                                f"{session['group']} · {session['side']} · MT5 aceptó el reintento "
+                                f"de {leg.get('stage', 'initial')}."
+                            )
+                        elif retry_result == "failed":
+                            outcomes.append(
+                                f"{session['group']} · {session['side']} · se detuvo el reintento "
+                                f"de {leg.get('stage', 'initial')}: {leg.get('retry_error', 'error MT5')}."
+                            )
                     initial = session["initial"]
                     if session.get("status", "").startswith("initial"):
                         reasons = [leg.get("exit_reason") or (self._history_reason(leg) if not leg.get("pending") else None) for leg in initial]

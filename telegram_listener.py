@@ -1094,6 +1094,9 @@ class TelegramMonitor:
                     "be_trigger": be_trigger, "cruise_floor": cruise_floor,
                     "gap_pips": max(0.0, favorable - stop_pips),
                     "progress": 50,
+                    "retrying": bool(leg.get("retrying")),
+                    "retry_count": int(leg.get("retry_count") or 0),
+                    "retry_at": float(leg.get("retry_at") or 0),
                 })
         return {
             "ok": True, "account": str(account.login), "server": str(account.server),
