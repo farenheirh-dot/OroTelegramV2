@@ -50,7 +50,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
-                    android:text="MT5 · solo lectura"
+                    android:text="MT5 · seguimiento en vivo"
                     android:textColor="#93A89E"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -60,7 +60,7 @@
                 android:layout_width="42dp"
                 android:layout_height="42dp"
                 android:background="@drawable/quick_action_bg"
-                android:contentDescription="Configuración de conexión"
+                android:contentDescription="Configuración"
                 android:minWidth="0dp"
                 android:minHeight="0dp"
                 android:padding="0dp"

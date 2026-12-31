@@ -1,5 +1,12 @@
 # Historial de versiones
 
+## 1.62 - 2026-12-31
+
+- Retirar el TP de MT5 10 pips antes del TP individual de la senal y activar Crucero al alcanzar ese precio, protegiendo el TP con el SL
+- Para ordenes sin TP, activar Crucero en +100 pips desde su ejecucion y mantener ese nivel como piso
+- Cerrar solo la orden afectada si MT5 rechaza el SL protector y reintentar el cierre hasta confirmarlo
+- Conservar el BE publicado y el SL a precio de entrada; mostrar el TP de senal en Android hasta iniciar Crucero
+
 ## 1.61 - 2026-12-31
 
 - Reintentar cada 10 segundos las entradas rechazadas por MT5 con `Invalid price` (10015), conservando el nivel de entrada de la estrategia y reevaluando en cada intento si corresponde una entrada a mercado

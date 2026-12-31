@@ -69,6 +69,57 @@ class CancellationConfirmationTests(unittest.TestCase):
         self.assertIn(other_chat_key, monitor.pending_cancel_message_tasks)
 
 
+class MobileStatusPayloadTests(unittest.TestCase):
+    def make_monitor(self, leg):
+        monitor = TelegramMonitor.__new__(TelegramMonitor)
+        monitor.visionarios_manager = SimpleNamespace(
+            live_status=lambda: [{
+                "side": "BUY",
+                "symbol": "XAUUSD",
+                "legs": [leg],
+            }],
+        )
+        return monitor
+
+    def payload_for(self, leg):
+        monitor = self.make_monitor(leg)
+        fake_mt5 = SimpleNamespace(
+            terminal_info=lambda: SimpleNamespace(connected=True),
+            account_info=lambda: SimpleNamespace(
+                login=1, server="demo", currency="USD",
+            ),
+        )
+        with patch("telegram_listener.mt5", fake_mt5):
+            return monitor._mobile_status_payload()["trades"][0]
+
+    def test_signal_tp_remains_visible_after_broker_tp_is_removed(self):
+        trade = self.payload_for({
+            "ticket": 1, "entry": 2000, "market_price": 2011,
+            "sl": 2000, "tp": 2012, "be": 2003.5,
+            "be_published": True, "be_done": True, "cruise": False,
+            "cruise_floor": 2012, "state": "open", "digits": 2,
+            "volume": 0.1, "profit": 1,
+        })
+
+        self.assertEqual(trade["tp"], 2012)
+        self.assertEqual(trade["phase"], "protected")
+        self.assertEqual(trade["be_trigger"], 2003.5)
+        self.assertEqual(trade["cruise_floor"], 2012)
+
+    def test_cruise_phase_starts_from_manager_state_not_old_floor_threshold(self):
+        trade = self.payload_for({
+            "ticket": 1, "entry": 2000, "market_price": 2011,
+            "sl": 2008, "tp": 2012, "be": 2003.5,
+            "be_published": True, "be_done": True, "cruise": True,
+            "cruise_floor": 2012, "state": "open", "digits": 2,
+            "volume": 0.1, "profit": 1,
+        })
+
+        self.assertEqual(trade["phase"], "cruise")
+        self.assertEqual(trade["tp"], 0)
+        self.assertEqual(trade["cruise_floor"], 2012)
+
+
 class CancellationConfirmationFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_text_is_processed_after_the_full_grace_period(self):
         monitor = TelegramMonitor.__new__(TelegramMonitor)

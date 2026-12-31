@@ -1068,9 +1068,17 @@ class TelegramMonitor:
                 tp = float(leg.get("tp") or 0)
                 favorable = ((market - entry) if side == "BUY" else (entry - market)) * PIPS_PER_PRICE_UNIT
                 stop_pips = ((sl - entry) if side == "BUY" else (entry - sl)) * PIPS_PER_PRICE_UNIT
-                be_trigger = entry + price_delta_for_pips(45) * (1 if side == "BUY" else -1)
-                cruise_floor = entry + price_delta_for_pips(90) * (1 if side == "BUY" else -1)
-                if bool(leg.get("cruise")) and stop_pips >= 89.5:
+                be_trigger = (
+                    float(leg["be"])
+                    if leg.get("be_published") and leg.get("be") is not None
+                    else entry + price_delta_for_pips(45) * (1 if side == "BUY" else -1)
+                )
+                default_cruise_floor = (
+                    tp if tp > 0 else
+                    entry + price_delta_for_pips(100) * (1 if side == "BUY" else -1)
+                )
+                cruise_floor = float(leg.get("cruise_floor") or default_cruise_floor)
+                if bool(leg.get("cruise")):
                     phase = "cruise"
                 elif bool(leg.get("be_done")):
                     phase = "protected"
@@ -1088,7 +1096,11 @@ class TelegramMonitor:
                     "market": market, "profit": float(leg.get("profit") or 0),
                     "digits": int(leg.get("digits") or session.get("digits") or 2),
                     "phase": phase, "show_entry": phase == "active",
-                    "sl_label": "Piso dinámico +90" if phase == "cruise" else "BE +3" if phase == "protected" else "SL",
+                    "sl_label": (
+                        "Piso TP señal" if phase == "cruise" and tp > 0
+                        else "Piso +100 pips" if phase == "cruise"
+                        else "BE (entrada)" if phase == "protected" else "SL"
+                    ),
                     "tp_label": "TP de señal" if phase != "cruise" else "",
                     "pips": favorable, "stop_pips": stop_pips,
                     "be_trigger": be_trigger, "cruise_floor": cruise_floor,
@@ -2966,7 +2978,7 @@ class TelegramMonitor:
                     pending_count += 1
                 phase = (
                     "CRUCERO" if leg.get("cruise")
-                    else "BE +3" if leg.get("be_done")
+                    else "BE (entrada)" if leg.get("be_done")
                     else "REENTRADA" if leg.get("stage") == "reentry"
                     else "SL / BE"
                 )
@@ -6440,7 +6452,7 @@ class TelegramMonitor:
         if self.visionarios_manager and self.visionarios_manager.is_busy:
             if not messagebox.askyesno(
                 "Secuencia de MT5 abierta",
-                "Hay operaciones u órdenes pendientes de Visionarios. MT5 conservará los SL/TP actuales, pero al cerrar OroTelegramV2 dejará de vigilar pendientes, activar BE +3 y gestionar el Crucero. ¿Cerrar de todas formas?",
+                "Hay operaciones u órdenes pendientes de Visionarios. MT5 conservará los SL/TP actuales, pero al cerrar OroTelegramV2 dejará de vigilar pendientes, activar BE a precio de entrada y gestionar el Crucero. ¿Cerrar de todas formas?",
             ):
                 return
         if self.client and self.loop:

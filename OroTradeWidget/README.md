@@ -6,7 +6,7 @@ Proyecto Android independiente de OroTelegramV2. Recibe desde su API de solo lec
 
 - Widgets de inicio horizontal y cuadrado, pantalla de operaciones en la app, historial de operaciones cerradas y notificación persistente.
 - Operaciones abiertas y pendientes con cotización, beneficio flotante, símbolo, lote y fase de protección de la estrategia.
-- Tras BE +3, conserva el TP original como referencia y oculta el precio de entrada. Al activar Crucero con piso +90, cambia a un medidor dinámico mercado–piso y muestra los pips de distancia.
+- Conserva el TP de senal en la barra hasta alcanzarlo. Crucero retira el TP de MT5 10 pips antes, protege el TP con el SL y continua con trailing ATR sin retroceder del objetivo; sin TP de senal, activa en +100 pips desde la ejecucion.
 - Diseño Oro Obsidiana en la app, historial, widgets y notificaciones: tipografía sans, cifras tabulares, tarjetas degradadas y cifras/barra animadas dentro de la app.
 - Icono adaptativo a color, símbolo de marca en el encabezado y silueta monocromática optimizada para el icono pequeño de notificación.
 - Animación breve del logo al iniciar la app, reproducida una sola vez y omisible con un toque.

@@ -4,6 +4,7 @@ import org.json.JSONObject
 
 data class Trade(
     val ticket: String,
+    val sessionKey: String,
     val symbol: String,
     val side: String,
     val status: String,
@@ -46,6 +47,8 @@ data class Trade(
             val isPending = j.optString("status").equals("PENDING", ignoreCase = true)
             val target = when {
                 isPending -> entry
+                phase == "active" && tp <= 0.0 -> beTrigger
+                phase != "cruise" && tp > 0.0 -> tp
                 phase == "active" -> beTrigger
                 else -> tp
             }
@@ -69,7 +72,7 @@ data class Trade(
                 else -> j.optInt("progress", 50)
             }
             return Trade(
-                j.optString("ticket"), j.optString("symbol"), side, j.optString("status"),
+                j.optString("ticket"), j.optString("session_key"), j.optString("symbol"), side, j.optString("status"),
                 j.optDouble("volume"), entry, sl, tp, market,
                 j.optDouble("profit"), j.optDouble("pips"), calculatedProgress, e.toFloat(),
                 j.optInt("digits", 2).coerceIn(0, 8),
@@ -95,6 +98,7 @@ data class Trade(
     }
     fun targetText(): String = when {
         isPending -> formatPrice(entry)
+        phase == "active" && tp > 0.0 -> "TP ${formatPrice(tp)}"
         phase == "active" -> "BE ${formatPrice(beTrigger)}"
         phase == "protected" -> "TP ${formatPrice(tp)}"
         phase == "cruise" -> ""

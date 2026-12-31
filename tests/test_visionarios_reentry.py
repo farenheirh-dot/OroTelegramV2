@@ -57,8 +57,8 @@ class ReentryTakeProfitTests(unittest.TestCase):
 
     def test_be_sets_fixed_reentry_target_with_cruise_disabled(self):
         cases = (
-            ("BUY", 3980.0, 3984.5, 3990.0, 3980.3),
-            ("SELL", 3980.0, 3975.5, 3970.0, 3979.7),
+            ("BUY", 3980.0, 3984.5, 3990.0, 3980.0),
+            ("SELL", 3980.0, 3975.5, 3970.0, 3980.0),
         )
         for side, entry, quote, target, stop in cases:
             with self.subTest(side=side):
@@ -83,10 +83,10 @@ class ReentryTakeProfitTests(unittest.TestCase):
         self.manage_at_quote(manager, session, leg, fake_mt5, 3984.5)
 
         manager._modify_leg.assert_called_once_with(
-            leg, session, sl=3980.3, tp=0,
+            leg, session, sl=3980.0, tp=None,
         )
         self.assertNotIn("reentry_tp", leg)
-        self.assertIsNone(leg["tp"])
+        self.assertEqual(leg["tp"], leg["signal_tp"])
         self.assertTrue(leg["be_done"])
 
     def test_reentry_closes_at_its_100_pip_target_with_cruise_disabled(self):
@@ -103,7 +103,7 @@ class ReentryTakeProfitTests(unittest.TestCase):
         )
         self.assertFalse(leg["cruise"])
 
-    def test_cruise_mode_applies_to_reentry_at_100_pips(self):
+    def test_cruise_mode_keeps_reentry_tp_until_its_own_buffer(self):
         manager, session, leg, position, fake_mt5 = self.make_trade(
             "BUY", 3980.0, True,
         )
@@ -113,10 +113,11 @@ class ReentryTakeProfitTests(unittest.TestCase):
         self.manage_at_quote(manager, session, leg, fake_mt5, 3990.0)
 
         manager._modify_leg.assert_called_once_with(
-            leg, session, sl=3989.0, tp=0,
+            leg, session, tp=4000.0,
         )
         manager._close_position_leg.assert_not_called()
-        self.assertTrue(leg["cruise"])
+        self.assertFalse(leg["cruise"])
+        self.assertEqual(leg["tp"], 4000.0)
         self.assertNotIn("reentry_tp", leg)
 
 

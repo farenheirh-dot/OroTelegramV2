@@ -16,7 +16,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -81,7 +80,7 @@ class MainActivity : Activity() {
         profitSummary = findViewById(R.id.summary_profit)
         updateButton = findViewById(R.id.update_button)
         connectButton = findViewById(R.id.connect_button)
-        findViewById<TextView>(R.id.version_text).text = "v${BuildConfig.VERSION_NAME} · Solo lectura"
+        findViewById<TextView>(R.id.version_text).text = "v${BuildConfig.VERSION_NAME} · seguimiento y control"
         updateButton.setOnClickListener { checkForUpdate() }
         findViewById<Button>(R.id.history_button).setOnClickListener {
             startActivity(Intent(this, HistoryActivity::class.java))
@@ -100,7 +99,7 @@ class MainActivity : Activity() {
             val host = prefs.getString(MonitorService.HOST, "").orEmpty()
             val token = prefs.getString(MonitorService.TOKEN, "").orEmpty()
             if (host.isBlank() || token.isBlank()) {
-                showConnectionSettings()
+                startActivity(Intent(this, ConfigurationActivity::class.java))
                 return@setOnClickListener
             }
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
@@ -116,7 +115,9 @@ class MainActivity : Activity() {
             freshness.text = "Sin lectura activa"
             connectButton.text = "Conectar"
         }
-        findViewById<Button>(R.id.config_button).setOnClickListener { showConnectionSettings() }
+        findViewById<Button>(R.id.config_button).setOnClickListener {
+            startActivity(Intent(this, ConfigurationActivity::class.java))
+        }
         renderSaved()
         if (savedInstanceState == null) showStartupAnimation()
     }
@@ -242,6 +243,7 @@ class MainActivity : Activity() {
         }
         val currency = root.optString("currency", "USD")
         val activeTickets = mutableSetOf<String>()
+        val cancelButtonSessions = mutableSetOf<String>()
         val pendingCount = trades.count { it.isPending }
         val openTrades = trades.filterNot { it.isPending }
         openSummary.text = String.format(Locale.US, "%02d", openTrades.size)
@@ -275,7 +277,9 @@ class MainActivity : Activity() {
         for (t in trades) {
             activeTickets.add(t.ticket)
             val previous = lastTrades[t.ticket]
-            val card = createTradeCard(t, currency)
+            val showCancelButton = t.isPending && t.sessionKey.isNotBlank() &&
+                cancelButtonSessions.add(t.sessionKey)
+            val card = createTradeCard(t, currency, showCancelButton)
             val params = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -294,6 +298,7 @@ class MainActivity : Activity() {
     private fun createTradeCard(
         trade: Trade,
         currency: String,
+        showCancelButton: Boolean,
     ): Pair<LinearLayout, TradeCardViews> {
         val tone = tradeTone(trade)
         val card = LinearLayout(this).apply {
@@ -352,6 +357,28 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { marginStart = dp(7) },
         )
+        if (showCancelButton) {
+            val cancel = Button(this).apply {
+                text = "×"
+                contentDescription = "Cancelar entradas pendientes de esta señal"
+                textSize = 17f
+                setTextColor(0xFFF07886.toInt())
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = 0
+                minimumHeight = 0
+                setPadding(0, 0, 0, 0)
+                background = roundedColor(0xFF2B1D21.toInt(), 0x66F07886, 999f)
+                setOnClickListener { confirmCancelPending(trade) }
+            }
+            header.addView(
+                cancel,
+                LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+                    marginStart = dp(7)
+                },
+            )
+        }
         card.addView(header)
 
         val profitRow = LinearLayout(this).apply {
@@ -699,50 +726,42 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showConnectionSettings() {
-        val prefs = getSharedPreferences(MonitorService.PREFS, MODE_PRIVATE)
-        val fields = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val padding = (20 * resources.displayMetrics.density).toInt()
-            setPadding(padding, 0, padding, 0)
+    private fun confirmCancelPending(trade: Trade) {
+        if (trade.sessionKey.isBlank()) {
+            Toast.makeText(this, "No se pudo identificar la señal pendiente.", Toast.LENGTH_LONG).show()
+            return
         }
-        val hostInput = android.widget.EditText(this).apply {
-            hint = "https://...trycloudflare.com"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine(true)
-            setText(prefs.getString(MonitorService.HOST, ""))
-        }
-        val tokenInput = android.widget.EditText(this).apply {
-            hint = "Token del Bridge"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
-            setText(prefs.getString(MonitorService.TOKEN, ""))
-        }
-        fields.addView(hostInput)
-        fields.addView(tokenInput)
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Configuración de conexión")
-            .setView(fields)
-            .setNegativeButton("Cancelar", null)
-            .setPositiveButton("Guardar", null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val host = hostInput.text.toString().trim().trimEnd('/')
-                val token = tokenInput.text.toString().trim()
-                if (host.isBlank() || token.isBlank()) {
-                    Toast.makeText(this, "Completa la dirección y el token del Bridge.", Toast.LENGTH_SHORT).show()
-                } else {
-                    prefs.edit()
-                        .putString(MonitorService.HOST, host)
-                        .putString(MonitorService.TOKEN, token)
-                        .apply()
-                    Toast.makeText(this, "Configuración guardada.", Toast.LENGTH_SHORT).show()
-                    dialog.dismiss()
+        AlertDialog.Builder(this)
+            .setTitle("Cancelar entradas pendientes")
+            .setMessage(
+                "Se cancelarán solo las entradas pendientes de esta señal. " +
+                    "Las posiciones ya abiertas permanecerán abiertas y bajo gestión.",
+            )
+            .setNegativeButton("Volver", null)
+            .setPositiveButton("Cancelar pendientes") { _, _ ->
+                updateExecutor.execute {
+                    try {
+                        val response = MobileControlClient.post(
+                            this,
+                            "cancel_scheduled_signal",
+                            JSONObject().put("session_key", trade.sessionKey),
+                        )
+                        val text = response.optString("text", "Entradas pendientes canceladas.")
+                        runOnUiThread {
+                            Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+                        }
+                    } catch (error: Exception) {
+                        runOnUiThread {
+                            Toast.makeText(
+                                this,
+                                error.message ?: "No se pudo cancelar la señal pendiente.",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
                 }
             }
-        }
-        dialog.show()
+            .show()
     }
 
     private fun showWidgetAppearance() {
